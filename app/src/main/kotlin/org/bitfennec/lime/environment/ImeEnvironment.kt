@@ -8,6 +8,7 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.util.TypedValue
 import android.view.WindowManager
+import org.bitfennec.lime.R
 import org.bitfennec.lime.application.Launcher
 import org.bitfennec.lime.data.theme.ThemeManager.prefs
 import org.bitfennec.lime.prefs.AppPrefs
@@ -162,12 +163,12 @@ object ImeEnvironment {
             .build()
         val candGlyphBox = max(candFm.bottom - candFm.top, candLayout.height)
         candidateRowHeight = max(
-            DevicesUtils.dip2px(40f),
+            context.resources.getDimensionPixelSize(R.dimen.candidate_touch_target),
             candGlyphBox + DevicesUtils.dip2px(8f)
         )
 
         heightForCandidatesArea = candidateRowHeight + heightForcomposingHeader
-        hardwareCandidatesRowHeight = DevicesUtils.dip2px(40f)
+        hardwareCandidatesRowHeight = candidateRowHeight
         val hardwareMinimumArea = when {
             isLandscapeFloat -> DevicesUtils.dip2px(56f)
             isFloating -> DevicesUtils.dip2px(64f)

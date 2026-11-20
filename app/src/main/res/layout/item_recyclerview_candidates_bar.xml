@@ -6,7 +6,8 @@
     android:layout_height="match_parent"
     android:orientation="vertical"
     android:gravity="center"
-    android:minWidth="44dp"
+    android:minWidth="@dimen/candidate_touch_target"
+    android:minHeight="@dimen/candidate_touch_target"
     android:layout_marginEnd="6dp"
     android:paddingStart="10dp"
     android:paddingEnd="10dp">

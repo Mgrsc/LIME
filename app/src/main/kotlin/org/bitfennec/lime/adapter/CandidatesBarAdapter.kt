@@ -1,6 +1,8 @@
 package org.bitfennec.lime.adapter
 
 import android.content.Context
+import android.text.Layout
+import android.text.TextPaint
 import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
@@ -27,6 +29,7 @@ import org.bitfennec.lime.manager.InputModeSwitcher
 import org.bitfennec.lime.core.CandidateListItem
 import org.bitfennec.lime.environment.ImeEnvironment
 import org.bitfennec.lime.inputmethod.calc.CalcResult.Companion.COMMENT_ERROR
+import kotlin.math.ceil
 
 /**
  * Adapter for candidate bar items (supports DiffUtil incremental updates).
@@ -91,6 +94,9 @@ class CandidatesBarAdapter(context: Context?) :
         val list = previewCandidates ?: mCandidatesList
         if (list.isEmpty() || position >= list.size) return
         val cand = list[position]
+        if (holder.boundCandidate != cand || holder.boundPosition != position) {
+            holder.itemView.cancelCandidateGesture()
+        }
         holder.boundCandidate = cand
         holder.boundPosition = position
         val candidateTextSize = ImeEnvironment.candidateTextSizeSp
@@ -110,6 +116,14 @@ class CandidatesBarAdapter(context: Context?) :
         }
 
         holder.textView.text = candidateText.format(cand.text, holder.textView.paint)
+        val measurementPaint = TextPaint(holder.textView.paint)
+        holder.textView.minWidth = ceil(listOf(LimeTypefaces.regular, LimeTypefaces.medium).maxOf { face ->
+            measurementPaint.typeface = face
+            maxOf(
+                Layout.getDesiredWidth(holder.textView.text, measurementPaint),
+                Layout.getDesiredWidth(candidateText.format(cand.text, measurementPaint), measurementPaint),
+            ).toDouble()
+        }).toInt() + holder.textView.compoundPaddingLeft + holder.textView.compoundPaddingRight
         holder.itemView.contentDescription = holder.itemView.context.getString(
             R.string.accessibility_candidate_item,
             position + 1,
@@ -144,7 +158,6 @@ class CandidatesBarAdapter(context: Context?) :
             else -> theme.keyTextColor
         }
         holder.textView.setTextColor(mainColor)
-        holder.itemView.minimumWidth = dip2px(if (isSelected) 52f else 44f)
         holder.textView.typeface = if (isSelected) {
             LimeTypefaces.medium
         } else {
@@ -165,6 +178,13 @@ class CandidatesBarAdapter(context: Context?) :
 
     override fun getItemCount(): Int {
         return previewCandidates?.size ?: mCandidatesList.size
+    }
+
+    override fun onViewRecycled(holder: SymbolHolder) {
+        holder.itemView.cancelCandidateGesture()
+        holder.boundCandidate = null
+        holder.boundPosition = RecyclerView.NO_POSITION
+        super.onViewRecycled(holder)
     }
 
     /**

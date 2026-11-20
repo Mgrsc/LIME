@@ -79,6 +79,9 @@ class CandidatesAdapter(context: Context?) :
     override fun onBindViewHolder(holder: SymbolHolder, position: Int) {
         if (position !in mCandidatesList.indices) return
         val cand = mCandidatesList[position]
+        if (holder.boundCandidate != cand || holder.boundPosition != position) {
+            holder.itemView.cancelCandidateGesture()
+        }
         holder.boundCandidate = cand
         holder.boundPosition = position
 
@@ -143,6 +146,13 @@ class CandidatesAdapter(context: Context?) :
 
     override fun getItemCount(): Int {
         return mCandidatesList.size
+    }
+
+    override fun onViewRecycled(holder: SymbolHolder) {
+        holder.itemView.cancelCandidateGesture()
+        holder.boundCandidate = null
+        holder.boundPosition = RecyclerView.NO_POSITION
+        super.onViewRecycled(holder)
     }
 
     fun setCandidates(newList: List<CandidateListItem>) {
