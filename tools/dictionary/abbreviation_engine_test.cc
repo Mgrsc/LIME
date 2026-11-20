@@ -8,6 +8,7 @@
 #include <rime/algo/syllabifier.h>
 #include <rime/candidate.h>
 #include <rime/dict/dictionary.h>
+#include <rime/dict/level_db.h>
 #include <rime/dict/user_dictionary.h>
 #include <rime/engine.h>
 #include <rime/gear/lime_learning_selection.h>
@@ -33,6 +34,145 @@ class BudgetTranslator : public ScriptTranslator {
 void Require(bool condition, const char* message) {
   if (!condition)
     throw std::runtime_error(message);
+}
+
+class ReadErrorDb : public LevelDb {
+ public:
+  using LevelDb::LevelDb;
+  DbReadStatus Read(const string&, string*) override {
+    return DbReadStatus::Error;
+  }
+};
+
+void TestAddEntryIfAbsent(const string& directory) {
+  auto* component = UserDb::Require("userdb");
+  an<Db> db(component->Create("personal_entry_test"));
+  UserDictionary dictionary("personal_entry_test", db);
+  Require(dictionary.Load(), "Personal entry database did not load");
+  DictEntry entry;
+  entry.text = "personal";
+  entry.custom_code = "test ";
+  entry.has_abbreviated_selection = true;
+  const string key = "test \tpersonal";
+  string value;
+  Require(dictionary.NewTransaction() && dictionary.AddEntryIfAbsent(entry) &&
+              dictionary.AddEntryIfAbsent(entry),
+          "First construction or repeated pending construction failed");
+  Require(db->Read(key, &value) == DbReadStatus::Found &&
+              UserDbValue(value).commits == 1 &&
+              !UserDbValue(value).has_abbreviated_selection,
+          "First construction did not remain a single unscoped entry");
+  Require(dictionary.RevertRecentTransaction() &&
+              db->Read(key, &value) == DbReadStatus::Missing,
+          "Undo retained first construction");
+  Require(dictionary.AddEntryIfAbsent(entry) && db->Fetch(key, &value),
+          "First construction was not stored");
+  const string before = value;
+  const auto tick = dictionary.tick();
+  Require(dictionary.AddEntryIfAbsent(entry) && db->Fetch(key, &value) &&
+              value == before && dictionary.tick() == tick,
+          "Repeated construction modified existing metadata");
+  for (const string existing : {"c=-3 d=2 t=7", "invalid", "c=0 d=0 t=0"}) {
+    Require(db->Update(key, existing) && dictionary.AddEntryIfAbsent(entry) &&
+                db->Fetch(key, &value) && value == existing,
+            "Construction replaced a retained or malformed record");
+  }
+  entry.text = "private";
+  lime::set_user_dict_writes_enabled(false);
+  Require(!dictionary.AddEntryIfAbsent(entry), "Private construction was written");
+  lime::set_user_dict_writes_enabled(true);
+  db->disable();
+  Require(!dictionary.AddEntryIfAbsent(entry), "Disabled database accepted construction");
+  db->enable();
+  an<Db> failure = New<ReadErrorDb>(path(directory) / "read_error", "read_error");
+  UserDictionary unreadable("read_error", failure);
+  Require(unreadable.Load() && !unreadable.AddEntryIfAbsent(entry) &&
+              !failure->Fetch("test \tprivate", &value),
+          "Read failure was interpreted as a missing entry");
+}
+
+void TestPersonalPhraseExposure(bool weight_ordered, bool contextual) {
+  the<Engine> engine(Engine::Create());
+  auto* schema = new Schema("pinyin");
+  schema->config()->SetBool("translator/weight_ordered", weight_ordered);
+  schema->config()->SetBool("translator/contextual_suggestions", contextual);
+  schema->config()->SetString("translator/user_dict",
+      "personal_exposure_" + std::to_string(weight_ordered) + "_" +
+          std::to_string(contextual));
+  engine->ApplySchema(schema);
+  auto* context = engine->context();
+  BudgetTranslator translator(engine.get());
+  auto* dictionary = translator.dictionary();
+  Syllabary syllabary;
+  Require(dictionary->primary_table()->GetSyllabary(&syllabary),
+          "Personal fixture has no syllabary");
+  map<string, SyllableId> ids;
+  SyllableId id = 0;
+  for (const auto& syllable : syllabary)
+    ids.emplace(syllable, id++);
+  auto entry = [&](const string& text, const vector<string>& syllables) {
+    DictEntry result;
+    result.text = text;
+    for (const auto& syllable : syllables)
+      result.code.push_back(ids.at(syllable));
+    return result;
+  };
+  auto personal = entry(u8"\u674e\u5c0f\u67d4", {"li", "xiao", "rou"});
+  auto system = entry(u8"\u4e2d\u56fd", {"zhong", "guo"});
+  auto other_reading = entry(system.text, {"zhong", "gua"});
+  Require(dictionary->CheckEntry(personal.text, personal.code) == EntryPresence::Absent &&
+              dictionary->CheckEntry(system.text, system.code) == EntryPresence::Present &&
+              dictionary->CheckEntry(other_reading.text, other_reading.code) == EntryPresence::Absent,
+          "System entry presence ignored text or complete pronunciation");
+  size_t allowance = 0;
+  Require(dictionary->CheckEntry(system.text, system.code, &allowance) == EntryPresence::Unknown,
+          "Presence scan exhaustion was treated as absence");
+  Dictionary unloaded("unloaded", {}, {}, nullptr);
+  Require(unloaded.CheckEntry(personal.text, personal.code) == EntryPresence::Unknown,
+          "Unavailable dictionary was treated as absence");
+  auto tables = dictionary->tables();
+  tables.push_back(New<Table>(path("unavailable-personal-pack.table.bin")));
+  Dictionary partial("partial", {}, tables, dictionary->prism());
+  Require(partial.CheckEntry(personal.text, personal.code) == EntryPresence::Unknown &&
+              partial.CheckEntry(system.text, system.code) == EntryPresence::Present,
+          "Unavailable pack was treated as absence or hid a confirmed system entry");
+  auto query = [&](const string& input) {
+    context->Clear();
+    context->set_input(input);
+    Segment segment(0, input.size());
+    segment.tags.insert("abc");
+    return translator.Query(input, segment);
+  };
+  auto baseline = query("lxr");
+  Require(baseline && baseline->Peek(), "Personal fixture has no baseline");
+  const auto head = baseline->Peek()->text();
+  Require(translator.user_dict()->UpdateEntry(personal, 1), "Cannot seed personal fixture");
+  auto translation = query("lxr");
+  Require(translation && translation->Peek()->text() == head,
+          "Personal exposure replaced the baseline head");
+  Require(translation->Next() && translation->Peek()->text() == personal.text,
+          "Personal phrase was not exposed immediately after the head");
+  auto promoted = As<Phrase>(translation->Peek());
+  Require(promoted && promoted->entry().is_abbreviated &&
+              !promoted->entry().has_abbreviated_selection &&
+              promoted->start() == 0 && promoted->end() == 3 &&
+              promoted->spans().Count() == 3 && !promoted->preedit().empty(),
+          "Exposed phrase lost spelling or input metadata");
+  size_t occurrences = 1;
+  for (size_t index = 0; translation->Next() && index < 512; ++index)
+    occurrences += translation->Peek()->text() == personal.text;
+  Require(occurrences == 1, "Exposed phrase remained duplicated in the tail");
+  auto competitor = entry(u8"\u674e\u5c0f\u7136", {"li", "xiao", "ran"});
+  Require(translator.user_dict()->UpdateEntry(competitor, 5), "Cannot seed competing personal phrase");
+  translation = query("lxr");
+  Require(translation->Peek()->text() == head && translation->Next() &&
+              translation->Peek()->text() == competitor.text,
+          "Personal competition ignored effective native weight");
+  personal.has_abbreviated_selection = true;
+  Require(translator.user_dict()->UpdateEntry(personal, 1), "Cannot seed explicit abbreviation preference");
+  translation = query("lxr");
+  Require(translation->Peek()->text() == personal.text,
+          "Weak exposure replaced an explicit abbreviation preference");
 }
 
 void TestAbbreviatedSelectionMetadata() {
@@ -319,7 +459,10 @@ int main(int argc, char** argv) {
   for (const bool weight_ordered : {false, true}) {
     TestFilteredUserEntries(weight_ordered, 1);
     TestFilteredUserEntries(weight_ordered, 2);
+    TestPersonalPhraseExposure(weight_ordered, false);
+    TestPersonalPhraseExposure(weight_ordered, true);
   }
+  TestAddEntryIfAbsent(user);
   TestDefaultSentenceLimit();
   TestConfiguredSentenceLimits(0, 1.0, true);
   TestConfiguredSentenceLimits(1, 1.0, true);

@@ -250,6 +250,35 @@ static void TestLearningSelection(Harness& harness, JNIEnv* env) {
   assert(preference_count(wrong) == 2);
 }
 
+static void TestPersonalVocabulary(Harness& harness, JNIEnv* env) {
+  native_setUserDictWritesEnabled(env, nullptr, JNI_TRUE);
+  const std::string name = "\u674e\u5c0f\u67d4";
+  harness.Type("pinyin", "rou");
+  harness.Pick("\u67d4");
+  harness.Type("pinyin", "lixiaorou");
+  harness.Pick("\u674e");
+  harness.Pick("\u5c0f");
+  assert(harness.Key(' ').commit == name);
+  harness.Type("pinyin", "lxr");
+  auto* context = rime::Service::instance().GetSession(g_session_id)->context();
+  auto menu = context->composition().back().menu;
+  assert(menu && menu->GetCandidateAt(0)->text() != name);
+  auto exposed = rime::As<rime::Phrase>(
+      rime::Candidate::GetGenuineCandidate(menu->GetCandidateAt(1)));
+  assert(exposed && exposed->text() == name && exposed->end() == 3 &&
+         exposed->entry().commit_count == 1 &&
+         exposed->entry().is_abbreviated &&
+         !exposed->entry().has_abbreviated_selection);
+  assert(harness.Pick(name).commit == name);
+  harness.Type("pinyin", "lxr");
+  auto preferred = rime::As<rime::Phrase>(
+      rime::Candidate::GetGenuineCandidate(context->GetSelectedCandidate()));
+  assert(preferred && preferred->text() == name &&
+         preferred->entry().has_abbreviated_selection &&
+         preferred->entry().commit_count == 2);
+  native_setUserDictWritesEnabled(env, nullptr, JNI_FALSE);
+}
+
 static void TestCandidateIdentity(Harness& harness, JNIEnv* env) {
   native_setUserDictWritesEnabled(env, nullptr, JNI_TRUE);
   const auto displayed = harness.Type("pinyin", "ni");
@@ -819,6 +848,7 @@ int main(int argc, char** argv) {
   TestCandidateStateRefresh(harness, env);
   if (argc == 5)
     TestActorCandidateState(harness, env);
+  TestPersonalVocabulary(harness, env);
   native_exitRime(env, nullptr);
   clear_cache(env);
   env->DeleteLocalRef(rime_class);

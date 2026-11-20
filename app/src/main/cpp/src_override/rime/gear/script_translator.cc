@@ -26,6 +26,7 @@
 #include <rime/dict/user_dictionary.h>
 #include <rime/gear/poet.h>
 #include <rime/gear/lime_learning_selection.h>
+#include <rime/gear/lime_user_dict_writes.h>
 #include <rime/gear/script_translator.h>
 #include <rime/gear/sentence_search.h>
 #include <rime/gear/translator_commons.h>
@@ -111,6 +112,8 @@ class ScriptSyllabifier : public PhraseSyllabifier {
   string GetOriginalSpelling(const Phrase& cand) const;
   bool IsCorrection(const Code& code, size_t code_length) const;
   bool HasSpellingPath(bool abbreviated) const;
+  bool HasExactSpelling(const Code& code, size_t end,
+                        bool full_spelling_only) const;
   bool IsVowellessSingleCharSyllableInput(const Code& code, size_t end) const;
 
   const SyllableGraph& syllable_graph() const { return syllable_graph_; }
@@ -151,6 +154,7 @@ class ScriptTranslation : public Translation {
   int Compare(an<Translation> other, const CandidateList& candidates) override;
   bool Next() override;
   an<Candidate> Peek() override;
+  an<Phrase> PersonalPhrase(Dictionary* dict, size_t* scan_remaining) const;
 
  protected:
   bool CheckEmpty();
@@ -208,7 +212,44 @@ class ScriptTranslation : public Translation {
   bool enable_correction_;
 };
 
-// ScriptTranslator implementation
+class PersonalPhraseTranslation : public Translation {
+ public:
+  PersonalPhraseTranslation(an<Translation> source, an<Phrase> personal)
+      : source_(std::move(source)), personal_(std::move(personal)) {}
+
+  an<Candidate> Peek() override {
+    return show_personal_ ? personal_ : source_->Peek();
+  }
+
+  bool Next() override {
+    if (exhausted())
+      return false;
+    if (!head_consumed_) {
+      head_consumed_ = true;
+      source_->Next();
+      show_personal_ = true;
+      return true;
+    }
+    if (show_personal_)
+      show_personal_ = false;
+    else
+      source_->Next();
+    while (!source_->exhausted()) {
+      auto candidate = source_->Peek();
+      if (!candidate || candidate->text() != personal_->text())
+        break;
+      source_->Next();
+    }
+    set_exhausted(source_->exhausted());
+    return !exhausted();
+  }
+
+ private:
+  an<Translation> source_;
+  an<Phrase> personal_;
+  bool head_consumed_ = false;
+  bool show_personal_ = false;
+};
 
 ScriptTranslator::ScriptTranslator(const Ticket& ticket)
     : Translator(ticket), Memory(ticket), TranslatorOptions(ticket) {
@@ -220,10 +261,16 @@ ScriptTranslator::ScriptTranslator(const Ticket& ticket)
           return;
         auto& segment = context->composition().back();
         const auto intent = context->get_property(lime::kExplicitLearningSelection);
-        if (intent == "1" || (intent.empty() && segment.selected_index > 0))
+        const bool explicit_selection =
+            intent == "1" || (intent.empty() && segment.selected_index > 0);
+        if (explicit_selection)
           segment.tags.insert(lime::kExplicitLearningSelection);
         else
           segment.tags.erase(lime::kExplicitLearningSelection);
+        if (explicit_selection && segment.selected_index > 0)
+          segment.tags.insert(lime::kCorrectedLearningSelection);
+        else
+          segment.tags.erase(lime::kCorrectedLearningSelection);
       },
       boost::signals2::at_front);
   if (Config* config = engine_->schema()->config()) {
@@ -288,6 +335,9 @@ an<Translation> ScriptTranslator::Query(const string& input,
     return nullptr;
   }
   an<Translation> translation = result;
+  constexpr size_t kPersonalPresenceScanLimit = 4096;
+  size_t personal_scan_remaining = kPersonalPresenceScanLimit;
+  auto personal = result->PersonalPhrase(dict_.get(), &personal_scan_remaining);
   if (result->syllabifier()->syllable_graph().pruned_abbreviations) {
     auto supplement = New<ScriptTranslation>(
         this, nullptr, poet_.get(), input, segment.start, end_of_input,
@@ -296,6 +346,10 @@ an<Translation> ScriptTranslator::Query(const string& input,
     if (supplement->Evaluate(dict_.get(),
                              enable_user_dict ? user_dict_.get() : nullptr,
                              result->syllabifier())) {
+      auto alternate = supplement->PersonalPhrase(dict_.get(),
+                                                  &personal_scan_remaining);
+      if (alternate && (!personal || alternate->weight() > personal->weight()))
+        personal = alternate;
       // Compare uses candidate length, learned status and quality; it does not
       // depend on the menu history. Keep the referenced list alive.
       static const CandidateList empty_candidates;
@@ -305,11 +359,15 @@ an<Translation> ScriptTranslator::Query(const string& input,
       translation = merged;
     }
   }
-  auto deduped = New<DistinctTranslation>(translation);
+  translation = New<DistinctTranslation>(translation);
   if (contextual_suggestions_) {
-    return poet_->ContextualWeighted(deduped, input, segment.start, this);
+    translation = poet_->ContextualWeighted(translation, input, segment.start,
+                                            this);
   }
-  return deduped;
+  if (personal && translation && !translation->exhausted() &&
+      translation->Peek() && translation->Peek()->text() != personal->text())
+    translation = New<PersonalPhraseTranslation>(translation, personal);
+  return translation;
 }
 
 static bool exceed_upperlimit(int length, int upper_limit) {
@@ -373,7 +431,9 @@ bool ScriptTranslator::ProcessSegmentOnCommit(CommitEntry& commit_entry,
   if (recognized) {
     const bool explicit_selection = seg.status >= Segment::kSelected &&
         seg.HasTag(lime::kExplicitLearningSelection);
-    queue_.emplace_back(phrase, explicit_selection);
+    queue_.push_back({phrase, explicit_selection,
+                      explicit_selection &&
+                          seg.HasTag(lime::kCorrectedLearningSelection)});
   }
 
   bool is_last_segment = (engine_ && engine_->context())
@@ -382,27 +442,57 @@ bool ScriptTranslator::ProcessSegmentOnCommit(CommitEntry& commit_entry,
 
   if (!recognized || is_last_segment) {
     if (!queue_.empty()) {
-      for (const auto& [p, explicit_selection] : queue_) {
+      for (const auto& selected : queue_) {
         CommitEntry single(this);
-        single.AppendPhrase(p);
-        single.commit_count = explicit_selection ? 1 : 0;
-        single.has_abbreviated_selection = p->entry().is_abbreviated;
+        single.AppendPhrase(selected.phrase);
+        single.commit_count = selected.explicit_selection ? 1 : 0;
+        single.has_abbreviated_selection = selected.phrase->entry().is_abbreviated;
         SaveCommitEntry(single);
       }
 
       if (queue_.size() > 1) {
         CommitEntry compound(this);
         compound.commit_count = 1;
-        for (const auto& [p, explicit_selection] : queue_) {
+        bool corrected_prefix = false;
+        bool explicit_prefix = true;
+        size_t next_start = 0;
+        bool complete_composition = recognized && is_last_segment;
+        for (size_t index = 0; index < queue_.size(); ++index) {
+          const auto& [p, explicit_selection, corrected_selection] = queue_[index];
+          complete_composition &= p->start() == next_start &&
+              p->entry().IsExactMatch() && !p->entry().is_fuzzy;
+          next_start = p->end();
           compound.AppendPhrase(p);
           compound.has_abbreviated_selection |= p->entry().is_abbreviated;
           if (!explicit_selection)
             compound.commit_count = 0;
+          if (index + 1 < queue_.size()) {
+            explicit_prefix &= explicit_selection;
+            corrected_prefix |= corrected_selection;
+          }
         }
         size_t char_count = 0;
         if (is_pure_cjk_phrase(compound.text, &char_count)) {
           DLOG(INFO) << "Intra-commit consolidation: " << compound.text;
           SaveCommitEntry(compound);
+          if (compound.commit_count == 0 && complete_composition &&
+              explicit_prefix && corrected_prefix &&
+              !queue_.back().explicit_selection && engine_ &&
+              next_start == engine_->context()->input().size() &&
+              !exceed_upperlimit(compound.Length(), max_word_length()) &&
+              lime::user_dict_writes_enabled() && dict_ && user_dict_) {
+            const auto& tail = queue_.back().phrase;
+            const auto input = engine_->context()->input().substr(
+                tail->start(), tail->end() - tail->start());
+            ScriptSyllabifier spelling(this, nullptr, input, tail->start());
+            spelling.BuildSyllableGraph(*dict_->prism());
+            if (spelling.HasExactSpelling(tail->code(), input.size(), true) &&
+                dict_->CheckEntry(compound.text, compound.code) ==
+                    EntryPresence::Absent) {
+              compound.has_abbreviated_selection = false;
+              user_dict_->AddEntryIfAbsent(compound);
+            }
+          }
         }
       }
     }
@@ -519,6 +609,35 @@ bool ScriptSyllabifier::HasSpelling(const Code& code,
     return false;
   };
   return visit(visit, 0, 0, false);
+}
+
+bool ScriptSyllabifier::HasExactSpelling(const Code& code, size_t end,
+                                        bool full_spelling_only) const {
+  set<pair<size_t, size_t>> visited;
+  auto visit = [&](auto&& self, size_t depth, size_t pos) -> bool {
+    if (!visited.emplace(depth, pos).second)
+      return false;
+    if (depth == code.size())
+      return pos == end;
+    auto start = syllable_graph_.edges.find(pos);
+    if (start == syllable_graph_.edges.end())
+      return false;
+    for (const auto& edge : start->second) {
+      if (edge.first > end)
+        break;
+      auto found = edge.second.find(code[depth]);
+      if (found == edge.second.end())
+        continue;
+      const auto& spelling = found->second;
+      if (!spelling.is_correction &&
+          (spelling.type == kNormalSpelling ||
+           (!full_spelling_only && spelling.type == kAbbreviation)) &&
+          self(self, depth + 1, edge.first))
+        return true;
+    }
+    return false;
+  };
+  return visit(visit, 0, 0);
 }
 
 bool ScriptSyllabifier::HasSpellingPath(bool abbreviated) const {
@@ -917,6 +1036,51 @@ bool ScriptTranslation::Next() {
     return true;
   }
   return false;
+}
+
+an<Phrase> ScriptTranslation::PersonalPhrase(Dictionary* dict,
+                                            size_t* scan_remaining) const {
+  if (!user_phrase_ || start_ + syllabifier_->syllable_graph().input_length !=
+                           end_of_input_)
+    return nullptr;
+  const size_t length = end_of_input_ - start_;
+  auto group = user_phrase_->find(length);
+  if (group == user_phrase_->end())
+    return nullptr;
+  constexpr size_t kPersonalEntryScanLimit = 64;
+  DictEntryList entries;
+  size_t scanned = 0;
+  for (auto cursor = group->second.Clone(); !cursor.exhausted() &&
+       scanned < kPersonalEntryScanLimit; cursor.Next(), ++scanned) {
+    auto entry = cursor.Peek();
+    if (entry && entry->commit_count > 0 && entry->IsExactMatch() &&
+        !entry->is_fuzzy && !entry->has_abbreviated_selection &&
+        syllabifier_->IsAbbreviated(*entry, length) &&
+        syllabifier_->HasExactSpelling(entry->code, length, false))
+      entries.push_back(entry);
+  }
+  std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+    return a->weight > b->weight;
+  });
+  for (const auto& entry : entries) {
+    if (dict->CheckEntry(entry->text, entry->code, scan_remaining) !=
+        EntryPresence::Absent)
+      continue;
+    auto personal = New<Phrase>(translator_->language(), "user_phrase", start_,
+                                end_of_input_, New<DictEntry>(*entry));
+    personal->set_quality(std::exp(entry->weight) + translator_->initial_quality() +
+                          entry->quality_len / length);
+    personal->set_preedit(syllabifier_->GetPreeditString(*personal));
+    if (personal->comment().empty()) {
+      auto spelling = syllabifier_->GetOriginalSpelling(*personal);
+      if (!spelling.empty() && (translator_->always_show_comments() ||
+                                spelling != personal->preedit()))
+        personal->set_comment(spelling);
+    }
+    personal->set_syllabifier(syllabifier_);
+    return personal;
+  }
+  return nullptr;
 }
 
 an<Candidate> ScriptTranslation::Peek() {

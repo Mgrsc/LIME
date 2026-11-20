@@ -64,7 +64,12 @@ class ScriptTranslator : public Translator,
   the<Corrector> corrector_;
   the<Poet> poet_;
   boost::signals2::scoped_connection selection_connection_;
-  vector<pair<an<Phrase>, bool>> queue_;
+  struct SelectedPhrase {
+    an<Phrase> phrase;
+    bool explicit_selection;
+    bool corrected_selection;
+  };
+  vector<SelectedPhrase> queue_;
   uint64_t search_revision_ = 0;
   an<SentenceSearchBudget> search_budget_;
 };

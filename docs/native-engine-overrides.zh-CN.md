@@ -13,12 +13,30 @@ CMake 将 `app/src/main/cpp/src_override/rime/` 整体覆盖到解包源码树�
 这些文件属于派生上游源码，不会随上游升级自动合并。升级版本时必须先逐文件
 比较新上游，再重放本地差异；不能仅修改版本号并继续覆盖旧头文件。
 
-## 新增／覆盖文件清单
+## 重点接口补丁（非完整清单）
+
+下表记录需要联动维护的重点接口，不代表全部覆盖文件。完整范围以
+`app/src/main/cpp/src_override/rime/` 目录为准；可用以下命令枚举：
+
+```sh
+rg --files app/src/main/cpp/src_override/rime | sort
+```
+
+升级上游时，必须按完整目录逐文件比较相同相对路径，不能只检查下表。
+上游没有对应路径的文件按本地新增文件维护。
 
 | 覆盖文件 | 1.17.0 原文件 SHA-256 | 本地语义差异 |
 | --- | --- | --- |
 | `rime/gear/poet.h` | `e1d3453c21777b7b56ec7f6ecb918b90115e903d5991dffc249ae969c9d5bee5` | 增加只读 `has_grammar()`；新增搜索只用于无语法模型路径。 |
-| `rime/dict/user_dictionary.h` | `972524e51b3571208d0b9707cf2e5be32686499c779586a89f41bcf4c274ef31` | 引入 `LookupBudget`；`Lookup` 增加默认空预算参数；迭代器增加按值 `Clone()`。末尾注释差异不属于语义变更。 |
+| `rime/gear/script_translator.h` | `df0b8a1fc45ebf28cce0f7c62d257d4564a728e438614316dc6501a516608323` | 声明新增搜索、个人词曝光及学习意图状态；与实现同步维护。 |
+| `rime/gear/script_translator.cc` | `539f28a31fa3f238d84088914597df1ac429906d9d5b4fd237151220f0b68848` | 接入有界简拼搜索、跨流一致排序、个人新词曝光与受限首次构词；维护逐段学习意图。 |
+| `rime/dict/dictionary.h` | `035d3497522b23a27882a4012f0b8a4022e606326891e8b86421ef9b1925f229` | 增加系统词典迭代器深复制和 `CheckEntry` 三态查询接口。 |
+| `rime/dict/dictionary.cc` | `4ea8012b5c873a264441db49e1e440a050e1569cd3a918a4977c15f7e246f1a7` | 深复制可变查询游标；按完整读音与文字有界检查系统词来源。 |
+| `rime/dict/user_dictionary.h` | `972524e51b3571208d0b9707cf2e5be32686499c779586a89f41bcf4c274ef31` | 引入 `LookupBudget`；`Lookup` 增加默认空预算参数；迭代器增加按值 `Clone()`；增加只在记录不存在时收录的 `AddEntryIfAbsent`。 |
+| `rime/dict/user_dictionary.cc` | `59c981b9e28ae08b52fac1b73f46f08727bdaf98f2015f6660cff661f25087bc` | 实现查询预算、按值迭代器复制、零提交保护和缺失词首次写入，保留原生事务及学习标记。 |
+| `rime/dict/db.h` | `aff7d802e323275af109815a1434a9e93e42a3eebb62d07e84dfbe24bb62e885` | 增加 `Read` 三态读取；未实现缺失识别的后端保守返回错误，不将 `Fetch=false` 当作不存在。 |
+| `rime/dict/level_db.h` | `c1dc428cd18a6fee5bc6c9b72ca762a03ab93e4b2137539603e2d7bafa27c9e3` | 实现三态读取接口，不改持久格式。 |
+| `rime/dict/level_db.cc` | `2b69db91b490917e10ec182cc288ad95794b3d143e3e0f81bbeabaa857a3f9a9` | 区分 LevelDB 的未找到与读取错误；新读取接口考虑当前写批次，避免同一事务重复构词。 |
 | `rime/dict/user_db.h` | `290606b72ec1df159d1f5b5667e6681ce69a5ae7c0ec9dd9ea1fe5d93e52fe29` | 原生词条值增加可选简拼选择标记，序列化、导入与合并共同保留；删除清除。 |
 | `rime/dict/user_db.cc` | `35d66a0805e5cb211d3d64905c8946f2aa3bc6d0e253861b88cfdc6c6eea587d` | 原生词条值增加可选简拼选择标记，序列化、导入与合并共同保留；删除清除。 |
 
@@ -68,9 +86,16 @@ Kotlin 与 JNI 的候选快照接口必须一并更新。签名变化后删除�
 增加明确次数或改变既有词的动态权重。入口判断也覆盖超过 `max_word_length`
 后直接更新组件的分支，不能只在 `Memorize` 阻断。明确选择整句后的组件仍使用
 原生零提交更新已有记录；`UserDictionary::UpdateEntry(..., 0)`
-必须在记录不存在时直接返回。同组合复合词要求每一段
-都有明确选择证据，避免默认前缀或后缀被另一段的点击升级成强词。独立提交仍
-不跨次合词。沿用原生事务、撤销、删词与重学机制，不增加第二套学习数据库。
+必须在记录不存在时直接返回。同组合复合词的明确强化仍要求每一段
+都有明确选择证据。另允许一种受限的首次构造事件：同一组合的前缀全部明确选择，
+且至少一段选中非默认项，最后一段默认确认；整词为 2～6 个纯中文字符，完整
+覆盖输入，末段有非模糊、非纠错的完整拼写路径，且整词不在系统字典和 UserDB 中。
+该事件通过 `AddEntryIfAbsent` 创建正常的 `c=1,a=0` 记录；既有记录、墓碑、
+无法解析的值和读取错误均不覆盖，不修改该记录的次数、动态权重和时间。
+该接口返回 `true` 表示记录已存在或本次创建成功，不表示一定发生了写入；
+读取错误、禁写和写入失败返回 `false`，调用方不据此推断是否新建。
+前缀仍按自身明确事件学习。纯默认、默认前缀、纯简拼默认收尾及独立提交均不
+获得这种构造资格。沿用原生事务、撤销、删词与重学机制，不增加第二套学习数据库。
 
 面板收尾与硬件标点保留已高亮候选的展示身份，使用非显式学习意图确认；
 普通空格继续在 Actor 中确认当前首选。按键从已发布候选解析目标，点击继续传递
@@ -91,6 +116,17 @@ JNI 的按键与候选选择入口都会声明 `0`／`1`，不会走这一推断
 旧版程序重新打包词条会丢弃该未知字段，因此降级不保证保留新标记。
 流内排序、主／补充流比较和下游去重必须采用同一学习资格，不能让系统同词
 先输出后隐藏已经获得缩写资格的用户版本。
+
+已收录的个人新词另获得一个受限曝光位：在主／补充流、去重及上下文处理之后，
+保留原首项，在其后最多插入一个完整覆盖输入、实际简拼匹配、非模糊／非纠错、
+正提交且未获得 `a=1` 的个人词，并跳过尾部同文本重复项。同码竞争使用原生有效
+权重。候选保留完整读音、输入跨度、预编辑与音节映射；此曝光不改数据库和强偏好。
+
+`Dictionary::CheckEntry` 按完整读音与文字检查各系统表，
+结果为存在、不存在、未知；已配置分表不可用时，未在其他表中确认存在的词返回
+未知。默认最多扫描 4096 个条目，主／补充流共享此额度。
+每个流最多检查 64 个完整跨度用户候选，不全库扫描。来源未知时不授予曝光或
+受限构造资格，既有排序继续工作；没有持久化来源缓存及其失效问题。
 
 ## 候选展示身份
 
@@ -143,10 +179,17 @@ Actor 在选择／删除及联想删除前校验身份，JNI 再校验原生版�
 ## 配套验证入口
 
 ```sh
+python3 -m unittest discover -s tools/dictionary -p "test_*.py"
 python3 tools/check_sentence_search.py --librime-build <host-build> --sanitize
 python3 tools/dictionary/check_learning.py --probe <engine-probe>
+python3 tools/dictionary/check_personal_vocabulary.py --probe <engine-probe> --output .dev/scratch/personal-vocabulary.json
 ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain
 ```
+
+`test_*.py` 覆盖词库工具的过滤、音节别名与更新检查；不联网。
+`check_personal_vocabulary.py` 自动创建临时目录，使用隔离 UserDB 验证个人新词的
+全拼／双拼／九键学习、简拼曝光、主动简拼强化、受限默认收尾构词、重启、
+重复构词、墓碑／重学，以及取消、撤销、独立提交和禁写等不应构词的分支。
 
 原生学习回归使用临时用户目录，检查独立提交不生成合并用户词、同组合学习及
 重启保留，并覆盖默认／明确确认、分段混合意图、撤销／取消、删词重学、

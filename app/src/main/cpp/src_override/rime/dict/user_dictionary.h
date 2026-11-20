@@ -71,6 +71,7 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
                      size_t limit = 0,
                      string* resume_key = NULL);
   bool UpdateEntry(const DictEntry& entry, int commits);
+  bool AddEntryIfAbsent(const DictEntry& entry);
   bool UpdateEntry(const DictEntry& entry,
                    int commits,
                    const string& new_entry_prefix);

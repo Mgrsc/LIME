@@ -6,6 +6,8 @@ namespace lime {
 
 inline constexpr char kExplicitLearningSelection[] =
     "_lime_explicit_learning_selection";
+inline constexpr char kCorrectedLearningSelection[] =
+    "_lime_corrected_learning_selection";
 
 class ScopedExplicitLearningSelection {
  public:

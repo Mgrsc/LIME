@@ -16,6 +16,33 @@
 
 namespace rime {
 
+EntryPresence Dictionary::CheckEntry(const string& text, const Code& code,
+                                      size_t* scan_remaining) const {
+  if (!loaded() || text.empty() || code.empty())
+    return EntryPresence::Unknown;
+  constexpr size_t kEntryScanLimit = 4096;
+  size_t allowance = kEntryScanLimit;
+  if (!scan_remaining)
+    scan_remaining = &allowance;
+  bool all_tables_available = true;
+  for (const auto& table : tables_) {
+    if (!table || !table->IsOpen()) {
+      all_tables_available = false;
+      continue;
+    }
+    for (auto entries = table->QueryPhrases(code); !entries.exhausted();
+         entries.Next()) {
+      if (!*scan_remaining)
+        return EntryPresence::Unknown;
+      --*scan_remaining;
+      if (entries.code() == code &&
+          table->GetEntryText(*entries.entry()) == text)
+        return EntryPresence::Present;
+    }
+  }
+  return all_tables_available ? EntryPresence::Absent : EntryPresence::Unknown;
+}
+
 namespace dictionary {
 
 struct Chunk {

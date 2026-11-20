@@ -22,6 +22,7 @@
 #include <rime/dict/table.h>
 #include <rime/dict/user_dictionary.h>
 #include <rime/dict/vocabulary.h>
+#include <rime/gear/lime_user_dict_writes.h>
 
 namespace rime {
 
@@ -438,6 +439,27 @@ size_t UserDictionary::LookupWords(UserDictEntryIterator* result,
 
 bool UserDictionary::UpdateEntry(const DictEntry& entry, int commits) {
   return UpdateEntry(entry, commits, "");
+}
+
+bool UserDictionary::AddEntryIfAbsent(const DictEntry& entry) {
+  if (!lime::user_dict_writes_enabled() || !loaded() || readonly() ||
+      entry.text.empty())
+    return false;
+  string code(entry.custom_code);
+  if (code.empty() && !TranslateCodeToString(entry.code, &code))
+    return false;
+  const string key = code + '\t' + entry.text;
+  string existing;
+  const auto status = db_->Read(key, &existing);
+  if (status != DbReadStatus::Missing)
+    return status == DbReadStatus::Found;
+  if (!UpdateTickCount(1))
+    return false;
+  UserDbValue value;
+  value.commits = 1;
+  value.tick = tick_;
+  value.dee = algo::formula_d(1.0, double(tick_), 0.0, 0.0);
+  return db_->Update(key, value.Pack());
 }
 
 bool UserDictionary::UpdateEntry(const DictEntry& entry,

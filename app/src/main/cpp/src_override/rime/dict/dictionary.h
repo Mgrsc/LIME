@@ -17,6 +17,8 @@
 
 namespace rime {
 
+enum class EntryPresence { Present, Absent, Unknown };
+
 namespace dictionary {
 
 struct Chunk;
@@ -89,6 +91,8 @@ class Dictionary : public Class<Dictionary, const Ticket&> {
                               const hash_set<string>* blacklist = nullptr);
   // translate syllable id sequence to string code
   RIME_DLL bool Decode(const Code& code, vector<string>* result);
+  RIME_DLL EntryPresence CheckEntry(const string& text, const Code& code,
+                                    size_t* scan_remaining = nullptr) const;
 
   const string& name() const { return name_; }
   RIME_DLL bool loaded() const;
