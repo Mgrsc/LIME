@@ -154,7 +154,9 @@ class ScriptTranslation : public Translation {
   int Compare(an<Translation> other, const CandidateList& candidates) override;
   bool Next() override;
   an<Candidate> Peek() override;
-  an<Phrase> PersonalPhrase(Dictionary* dict, size_t* scan_remaining) const;
+  vector<an<Phrase>> PersonalPhrases(Dictionary* dict,
+                                     bool allow_system_entries,
+                                     size_t* scan_remaining) const;
 
  protected:
   bool CheckEmpty();
@@ -214,29 +216,56 @@ class ScriptTranslation : public Translation {
 
 class PersonalPhraseTranslation : public Translation {
  public:
-  PersonalPhraseTranslation(an<Translation> source, an<Phrase> personal)
-      : source_(std::move(source)), personal_(std::move(personal)) {}
+  PersonalPhraseTranslation(an<Translation> source,
+                            vector<an<Phrase>> candidates)
+      : source_(std::move(source)), candidates_(std::move(candidates)) {}
 
   an<Candidate> Peek() override {
-    return show_personal_ ? personal_ : source_->Peek();
+    if (show_personal_)
+      return promoted_;
+    auto candidate = source_->Peek();
+    if (!head_consumed_ && candidate)
+      head_text_ = candidate->text();
+    return candidate;
   }
 
   bool Next() override {
     if (exhausted())
       return false;
     if (!head_consumed_) {
+      if (head_text_.empty() && !source_->exhausted()) {
+        if (auto head = source_->Peek())
+          head_text_ = head->text();
+      }
       head_consumed_ = true;
       source_->Next();
-      show_personal_ = true;
-      return true;
+      string second_text;
+      if (!source_->exhausted()) {
+        if (auto second = source_->Peek())
+          second_text = second->text();
+      }
+      for (auto& candidate : candidates_) {
+        if (candidate && candidate->text() != head_text_ &&
+            candidate->text() != second_text) {
+          promoted_ = std::move(candidate);
+          break;
+        }
+      }
+      candidates_.clear();
+      if (promoted_) {
+        show_personal_ = true;
+        return true;
+      }
+      set_exhausted(source_->exhausted());
+      return !exhausted();
     }
     if (show_personal_)
       show_personal_ = false;
     else
       source_->Next();
-    while (!source_->exhausted()) {
+    while (promoted_ && !source_->exhausted()) {
       auto candidate = source_->Peek();
-      if (!candidate || candidate->text() != personal_->text())
+      if (!candidate || candidate->text() != promoted_->text())
         break;
       source_->Next();
     }
@@ -246,7 +275,9 @@ class PersonalPhraseTranslation : public Translation {
 
  private:
   an<Translation> source_;
-  an<Phrase> personal_;
+  vector<an<Phrase>> candidates_;
+  an<Phrase> promoted_;
+  string head_text_;
   bool head_consumed_ = false;
   bool show_personal_ = false;
 };
@@ -337,7 +368,10 @@ an<Translation> ScriptTranslator::Query(const string& input,
   an<Translation> translation = result;
   constexpr size_t kPersonalPresenceScanLimit = 4096;
   size_t personal_scan_remaining = kPersonalPresenceScanLimit;
-  auto personal = result->PersonalPhrase(dict_.get(), &personal_scan_remaining);
+  const bool allow_system_exposure =
+      !result->syllabifier()->HasSpellingPath(false);
+  auto personal_candidates = result->PersonalPhrases(
+      dict_.get(), allow_system_exposure, &personal_scan_remaining);
   if (result->syllabifier()->syllable_graph().pruned_abbreviations) {
     auto supplement = New<ScriptTranslation>(
         this, nullptr, poet_.get(), input, segment.start, end_of_input,
@@ -346,10 +380,26 @@ an<Translation> ScriptTranslator::Query(const string& input,
     if (supplement->Evaluate(dict_.get(),
                              enable_user_dict ? user_dict_.get() : nullptr,
                              result->syllabifier())) {
-      auto alternate = supplement->PersonalPhrase(dict_.get(),
-                                                  &personal_scan_remaining);
-      if (alternate && (!personal || alternate->weight() > personal->weight()))
-        personal = alternate;
+      auto alternates = supplement->PersonalPhrases(
+          dict_.get(), false, &personal_scan_remaining);
+      if (!alternates.empty()) {
+        personal_candidates.insert(personal_candidates.end(),
+                                   alternates.begin(), alternates.end());
+        std::stable_sort(personal_candidates.begin(), personal_candidates.end(),
+                         [](const auto& a, const auto& b) {
+                           return a->weight() > b->weight();
+                         });
+        constexpr size_t kMaxPersonalCandidates = 3;
+        vector<an<Phrase>> deduplicated;
+        set<string> seen_texts;
+        for (auto& phrase : personal_candidates) {
+          if (deduplicated.size() >= kMaxPersonalCandidates)
+            break;
+          if (phrase && seen_texts.insert(phrase->text()).second)
+            deduplicated.push_back(std::move(phrase));
+        }
+        personal_candidates = std::move(deduplicated);
+      }
       // Compare uses candidate length, learned status and quality; it does not
       // depend on the menu history. Keep the referenced list alive.
       static const CandidateList empty_candidates;
@@ -364,9 +414,10 @@ an<Translation> ScriptTranslator::Query(const string& input,
     translation = poet_->ContextualWeighted(translation, input, segment.start,
                                             this);
   }
-  if (personal && translation && !translation->exhausted() &&
-      translation->Peek() && translation->Peek()->text() != personal->text())
-    translation = New<PersonalPhraseTranslation>(translation, personal);
+  if (!personal_candidates.empty() && translation &&
+      !translation->exhausted())
+    translation = New<PersonalPhraseTranslation>(
+        translation, std::move(personal_candidates));
   return translation;
 }
 
@@ -1038,23 +1089,26 @@ bool ScriptTranslation::Next() {
   return false;
 }
 
-an<Phrase> ScriptTranslation::PersonalPhrase(Dictionary* dict,
-                                            size_t* scan_remaining) const {
+vector<an<Phrase>> ScriptTranslation::PersonalPhrases(
+    Dictionary* dict,
+    bool allow_system_entries,
+    size_t* scan_remaining) const {
   if (!user_phrase_ || start_ + syllabifier_->syllable_graph().input_length !=
                            end_of_input_)
-    return nullptr;
+    return {};
   const size_t length = end_of_input_ - start_;
   auto group = user_phrase_->find(length);
   if (group == user_phrase_->end())
-    return nullptr;
+    return {};
   constexpr size_t kPersonalEntryScanLimit = 64;
   DictEntryList entries;
   size_t scanned = 0;
   for (auto cursor = group->second.Clone(); !cursor.exhausted() &&
        scanned < kPersonalEntryScanLimit; cursor.Next(), ++scanned) {
     auto entry = cursor.Peek();
-    if (entry && entry->commit_count > 0 && entry->IsExactMatch() &&
-        !entry->is_fuzzy && !entry->has_abbreviated_selection &&
+    if (entry && entry->commit_count > 0 && entry->code.size() >= 2 &&
+        entry->IsExactMatch() && !entry->is_fuzzy &&
+        !entry->has_abbreviated_selection &&
         syllabifier_->IsAbbreviated(*entry, length) &&
         syllabifier_->HasExactSpelling(entry->code, length, false))
       entries.push_back(entry);
@@ -1062,10 +1116,19 @@ an<Phrase> ScriptTranslation::PersonalPhrase(Dictionary* dict,
   std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
     return a->weight > b->weight;
   });
+  constexpr size_t kMaxPersonalCandidates = 3;
+  vector<an<Phrase>> phrases;
+  set<string> seen_texts;
   for (const auto& entry : entries) {
-    if (dict->CheckEntry(entry->text, entry->code, scan_remaining) !=
-        EntryPresence::Absent)
+    if (phrases.size() >= kMaxPersonalCandidates)
+      break;
+    if (seen_texts.count(entry->text))
       continue;
+    if (!allow_system_entries &&
+        dict->CheckEntry(entry->text, entry->code, scan_remaining) !=
+            EntryPresence::Absent)
+      continue;
+    seen_texts.insert(entry->text);
     auto personal = New<Phrase>(translator_->language(), "user_phrase", start_,
                                 end_of_input_, New<DictEntry>(*entry));
     personal->set_quality(std::exp(entry->weight) + translator_->initial_quality() +
@@ -1078,9 +1141,9 @@ an<Phrase> ScriptTranslation::PersonalPhrase(Dictionary* dict,
         personal->set_comment(spelling);
     }
     personal->set_syllabifier(syllabifier_);
-    return personal;
+    phrases.push_back(std::move(personal));
   }
-  return nullptr;
+  return phrases;
 }
 
 an<Candidate> ScriptTranslation::Peek() {

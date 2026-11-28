@@ -73,6 +73,99 @@ def main():
                                            f"pinyin {short} clear"])
             assert require_exposure(rows, short, text) == 1
 
+        chichu = "\u5f73\u4e8d"
+        chichu_user = work / "system_chichu"
+        rows = run("system_chichu_full", [
+            "pinyin cc clear",
+            "pinyin chichu pick=" + chichu,
+            "pinyin chichu clear",
+            "pinyin cc clear",
+            "pinyin chic clear",
+            "pinyin chchu clear",
+        ], chichu_user)
+        assert typed(rows, "chichu")[-1]["candidates"][0] == chichu, rows
+        cc_before, cc_after = typed(rows, "cc")
+        assert cc_before["candidates"][0] == cc_after["candidates"][0], rows
+        assert require_exposure(rows, "cc", chichu) == 1
+        assert cc_after["candidates"].index(chichu) == 1, cc_after
+        assert require_exposure(rows, "chic", chichu) == 1
+        assert require_exposure(rows, "chchu", chichu) == 1
+        rows = run("system_chichu_top2_skip", [
+            "pinyin chuncui pick=\u7eaf\u7cb9",
+            "pinyin congci pick=\u4ece\u6b64",
+            "pinyin cc clear",
+        ], chichu_user)
+        cc_top2 = typed(rows, "cc")[-1]
+        assert cc_top2["candidates"][:3] == ["\u7eaf\u7cb9", chichu, "\u4ece\u6b64"], cc_top2
+        rows = run("system_chichu_restart", ["pinyin cc clear"], chichu_user)
+        assert require_exposure(rows, "cc", chichu) == 1
+        rows = run("system_chichu_upgrade", [
+            "pinyin cc pick=" + chichu,
+            "pinyin cc clear",
+        ], chichu_user)
+        assert typed(rows, "cc")[-1]["candidates"][0] == chichu, rows
+        rows = run("system_chichu_upgrade_restart", ["pinyin cc clear"], chichu_user)
+        assert typed(rows, "cc")[-1]["candidates"][0] == chichu, rows
+
+        for full, short, word, head in (
+            ("taotie", "tt", "\u9955\u992e", "\u5929\u5929"),
+            ("zhendejiade", "zdjd", "\u771f\u7684\u5047\u7684", "\u771f\u7684\u89c9\u5f97"),
+        ):
+            rare_user = work / ("system_rare_" + short)
+            rows = run("system_rare_" + short, [
+                f"pinyin {full} pick={word}",
+                f"pinyin {short} clear",
+            ], rare_user)
+            row = typed(rows, short)[-1]
+            assert row["candidates"][0] == head, row
+            assert require_exposure(rows, short, word) == 1
+            assert row["candidates"].index(word) == 1, row
+            rows = run("system_rare_upgrade_" + short, [
+                f"pinyin {short} pick={word}",
+                f"pinyin {short} clear",
+            ], rare_user)
+            assert typed(rows, short)[-1]["candidates"][0] == word, rows
+
+        for schema, full, target_short, word in (
+            ("pinyin", "pingan", "pan", "\u5e73\u5b89"),
+            ("pinyin", "wanan", "wan", "\u665a\u5b89"),
+            ("pinyin", "rou", "r", "\u63c9"),
+            ("t9_pinyin", "244248", "22", chichu),
+        ):
+            rows = run("guard_" + target_short, [
+                f"{schema} {full} pick={word}",
+                f"{schema} {target_short} clear",
+            ])
+            row = typed(rows, target_short)[-1]
+            assert word not in row["candidates"][:3], row
+            require_no_user_phrase([row], target_short, word)
+
+        duan = "\u90fd\u5b89"
+        rows = run("multi_reading_system_only", [
+            *[f"pinyin duan pick={duan}" for _ in range(5)],
+            "pinyin dan clear",
+        ])
+        dan_guard = typed(rows, "dan")[-1]
+        assert duan not in dan_guard["candidates"][:3], dan_guard
+        require_no_user_phrase([dan_guard], "dan", duan)
+
+        multi_reading_user = work / "multi_reading_dan"
+        rows = run("multi_reading_personal_first", [
+            "pinyin douan pick=\u90fd,pick=\u5b89",
+            "pinyin dan clear",
+        ], multi_reading_user)
+        dan_first = typed(rows, "dan")[-1]
+        assert require_exposure(rows, "dan", duan) == 1
+        assert dan_first["candidates"].index(duan) == 1, dan_first
+        rows = run("multi_reading_personal_survives_system", [
+            *[f"pinyin duan pick={duan}" for _ in range(20)],
+            "pinyin dan clear",
+        ], multi_reading_user)
+        dan_after = typed(rows, "dan")[-1]
+        assert dan_after["candidates"][0] == dan_first["candidates"][0], dan_after
+        assert require_exposure(rows, "dan", duan) == 1
+        assert dan_after["candidates"].index(duan) == 1, dan_after
+
         construct = "pinyin lixiaorou pick=" + PARTS[0] + ",pick=" + PARTS[1] + ",space"
         seed = "pinyin rou pick=" + PARTS[2]
         for schema, full, tail, query in (

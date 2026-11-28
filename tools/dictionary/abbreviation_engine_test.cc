@@ -7,15 +7,18 @@
 #include <rime/config.h>
 #include <rime/algo/syllabifier.h>
 #include <rime/candidate.h>
+#include <rime/commit_history.h>
 #include <rime/dict/dictionary.h>
 #include <rime/dict/level_db.h>
 #include <rime/dict/user_dictionary.h>
 #include <rime/engine.h>
+#include <rime/gear/grammar.h>
 #include <rime/gear/lime_learning_selection.h>
 #include <rime/gear/lime_user_dict_writes.h>
 #include <rime/gear/script_translator.h>
 #include <rime/gear/sentence_search.h>
 #include <rime/gear/translator_commons.h>
+#include <rime/registry.h>
 #include <rime/schema.h>
 #include <rime/ticket.h>
 #include <rime/menu.h>
@@ -173,6 +176,277 @@ void TestPersonalPhraseExposure(bool weight_ordered, bool contextual) {
   translation = query("lxr");
   Require(translation->Peek()->text() == personal.text,
           "Weak exposure replaced an explicit abbreviation preference");
+}
+
+void TestSystemWordAbbreviatedExposure(bool weight_ordered, bool contextual) {
+  the<Engine> engine(Engine::Create());
+  auto* schema = new Schema("pinyin");
+  schema->config()->SetBool("translator/weight_ordered", weight_ordered);
+  schema->config()->SetBool("translator/contextual_suggestions", contextual);
+  schema->config()->SetString("translator/user_dict",
+      "system_exposure_" + std::to_string(weight_ordered) + "_" +
+          std::to_string(contextual));
+  engine->ApplySchema(schema);
+  auto* context = engine->context();
+  for (const string option : {"ascii_mode", "emoji", "traditionalization"})
+    context->set_option(option, false);
+  BudgetTranslator translator(engine.get());
+  Syllabary syllabary;
+  Require(translator.dictionary()->primary_table()->GetSyllabary(&syllabary),
+          "System exposure fixture has no syllabary");
+  map<string, SyllableId> ids;
+  SyllableId id = 0;
+  for (const auto& syllable : syllabary)
+    ids.emplace(syllable, id++);
+  auto entry = [&](const string& text, const vector<string>& syllables) {
+    DictEntry result;
+    result.text = text;
+    for (const auto& syllable : syllables)
+      result.code.push_back(ids.at(syllable));
+    return result;
+  };
+  auto query = [&](const string& input) {
+    context->Clear();
+    context->set_input(input);
+    Segment segment(0, input.size());
+    segment.tags.insert("abc");
+    return translator.Query(input, segment);
+  };
+  auto baseline = query("cc");
+  Require(baseline && baseline->Peek(), "System exposure fixture has no baseline");
+  const string baseline_head = baseline->Peek()->text();
+  Require(baseline->Next() && baseline->Peek(),
+          "System exposure fixture has no second candidate");
+  const string baseline_second = baseline->Peek()->text();
+
+  auto rare_system = entry(u8"\u5f73\u4e8d", {"chi", "chu"});
+  auto top_first = entry(u8"\u7eaf\u7cb9", {"chun", "cui"});
+  auto top_second = entry(u8"\u4ece\u6b64", {"cong", "ci"});
+  auto single_char = entry(u8"\u63c9", {"rou"});
+  auto full_path_word = entry(u8"\u5e73\u5b89", {"ping", "an"});
+
+  Require(translator.user_dict()->UpdateEntry(rare_system, 1),
+          "Cannot seed rare system word");
+  auto translation = query("cc");
+  Require(translation && translation->Peek()->text() == baseline_head,
+          "Rare system word exposure replaced the baseline head");
+  Require(translation->Next() && translation->Peek()->text() == rare_system.text,
+          "Rare system word was not exposed at position 2");
+  auto promoted = As<Phrase>(translation->Peek());
+  Require(promoted && promoted->entry().is_abbreviated &&
+              !promoted->entry().has_abbreviated_selection &&
+              promoted->start() == 0 && promoted->end() == 2,
+          "Exposed system word lost abbreviation metadata");
+  Require(translation->Next() && translation->Peek()->text() == baseline_second,
+          "Original second candidate did not shift to position 3");
+  size_t occurrences = 1;
+  for (size_t index = 0; translation->Next() && index < 512; ++index)
+    occurrences += translation->Peek()->text() == rare_system.text;
+  Require(occurrences == 1, "Exposed system word remained duplicated in the tail");
+
+  Require(translator.user_dict()->UpdateEntry(top_first, 10) &&
+              translator.user_dict()->UpdateEntry(top_second, 8),
+          "Cannot seed top-2 competing words");
+  translation = query("cc");
+  Require(translation && translation->Peek()->text() == top_first.text &&
+              translation->Next() &&
+              translation->Peek()->text() == rare_system.text &&
+              translation->Next() &&
+              translation->Peek()->text() == top_second.text,
+          "Top-2 words consumed the exposure slot instead of skipping");
+
+  Require(translator.user_dict()->UpdateEntry(single_char, 20),
+          "Cannot seed single-char word");
+  translation = query("r");
+  Require(translation && !translation->exhausted() &&
+              translation->Peek()->text() != single_char.text &&
+              (!translation->Next() ||
+               translation->Peek()->text() != single_char.text),
+          "Single-char word polluted single-letter abbreviation");
+
+  Require(translator.user_dict()->UpdateEntry(full_path_word, 20),
+          "Cannot seed full-path word");
+  translation = query("pan");
+  Require(translation && !translation->exhausted() &&
+              translation->Peek()->text() != full_path_word.text &&
+              (!translation->Next() ||
+               translation->Peek()->text() != full_path_word.text),
+          "System word polluted full-spelling input");
+
+  rare_system.has_abbreviated_selection = true;
+  Require(translator.user_dict()->UpdateEntry(rare_system, 1),
+          "Cannot upgrade system word with explicit abbreviation selection");
+  translation = query("cc");
+  Require(translation && translation->Peek()->text() == rare_system.text,
+          "Explicit abbreviation selection did not promote rare system word to head");
+}
+
+void TestSameTextMultiReadingExposure(bool weight_ordered) {
+  the<Engine> engine(Engine::Create());
+  auto* schema = new Schema("pinyin");
+  schema->config()->SetBool("translator/weight_ordered", weight_ordered);
+  schema->config()->SetString(
+      "translator/user_dict",
+      "multi_reading_exposure_" + std::to_string(weight_ordered));
+  engine->ApplySchema(schema);
+  auto* context = engine->context();
+  for (const string option : {"ascii_mode", "emoji", "traditionalization"})
+    context->set_option(option, false);
+  BudgetTranslator translator(engine.get());
+  auto* dictionary = translator.dictionary();
+  Syllabary syllabary;
+  Require(dictionary->primary_table()->GetSyllabary(&syllabary),
+          "Multi-reading fixture has no syllabary");
+  map<string, SyllableId> ids;
+  SyllableId id = 0;
+  for (const auto& syllable : syllabary)
+    ids.emplace(syllable, id++);
+  auto entry = [&](const string& text, const vector<string>& syllables) {
+    DictEntry result;
+    result.text = text;
+    for (const auto& syllable : syllables)
+      result.code.push_back(ids.at(syllable));
+    return result;
+  };
+  auto query = [&](const string& input) {
+    context->Clear();
+    context->set_input(input);
+    Segment segment(0, input.size());
+    segment.tags.insert("abc");
+    return translator.Query(input, segment);
+  };
+  auto system_reading = entry(u8"\u90fd\u5b89", {"du", "an"});
+  auto personal_reading = entry(u8"\u90fd\u5b89", {"dou", "an"});
+  Require(dictionary->CheckEntry(system_reading.text, system_reading.code) ==
+                  EntryPresence::Present &&
+              dictionary->CheckEntry(personal_reading.text,
+                                     personal_reading.code) ==
+                  EntryPresence::Absent,
+          "Multi-reading fixture dictionary assumptions changed");
+
+  auto baseline = query("dan");
+  Require(baseline && baseline->Peek(), "Multi-reading fixture has no baseline");
+  const string baseline_head = baseline->Peek()->text();
+
+  Require(translator.user_dict()->UpdateEntry(system_reading, 20),
+          "Cannot seed system reading entry");
+  auto translation = query("dan");
+  Require(translation && translation->Peek()->text() == baseline_head &&
+              (!translation->Next() ||
+               translation->Peek()->text() != system_reading.text),
+          "System reading bypassed full-spelling exposure guard");
+
+  Require(translator.user_dict()->UpdateEntry(personal_reading, 1),
+          "Cannot seed personal reading entry");
+  translation = query("dan");
+  Require(translation && translation->Peek()->text() == baseline_head,
+          "Multi-reading exposure replaced baseline head");
+  Require(translation->Next() &&
+              translation->Peek()->text() == personal_reading.text,
+          "Personal reading was shadowed by higher-weight system reading");
+  auto promoted = As<Phrase>(translation->Peek());
+  Require(promoted && promoted->code() == personal_reading.code &&
+              promoted->entry().is_abbreviated &&
+              !promoted->entry().has_abbreviated_selection,
+          "Exposed multi-reading phrase lost personal reading metadata");
+  size_t occurrences = 1;
+  for (size_t index = 0; translation->Next() && index < 512; ++index)
+    occurrences += translation->Peek()->text() == personal_reading.text;
+  Require(occurrences == 1, "Multi-reading exposed phrase duplicated in tail");
+}
+
+class TestContextualGrammar : public Grammar {
+ public:
+  explicit TestContextualGrammar(Config*) {}
+  double Query(const string& context, const string& word, bool) override {
+    if (context != "CTX")
+      return 0.0;
+    if (word == u8"\u5e38\u5e38")
+      return 8.0;
+    if (word == u8"\u4ece\u6b64")
+      return 4.0;
+    return 0.0;
+  }
+};
+
+struct GrammarRegistryGuard {
+  explicit GrammarRegistryGuard(ComponentBase* component) {
+    Require(Registry::instance().Find("grammar") == nullptr,
+            "Unexpected pre-registered grammar component");
+    Registry::instance().Register("grammar", component);
+  }
+  ~GrammarRegistryGuard() { Registry::instance().Unregister("grammar"); }
+};
+
+void TestContextualAbbreviatedExposure(bool weight_ordered) {
+  GrammarRegistryGuard guard(new Component<TestContextualGrammar>());
+  the<Engine> engine(Engine::Create());
+  auto* schema = new Schema("pinyin");
+  schema->config()->SetBool("translator/weight_ordered", weight_ordered);
+  schema->config()->SetBool("translator/contextual_suggestions", true);
+  schema->config()->SetString(
+      "translator/user_dict",
+      "contextual_exposure_" + std::to_string(weight_ordered));
+  engine->ApplySchema(schema);
+  auto* context = engine->context();
+  for (const string option : {"ascii_mode", "emoji", "traditionalization"})
+    context->set_option(option, false);
+  context->commit_history().Push(CommitRecord{"context", "CTX"});
+
+  BudgetTranslator translator(engine.get());
+  Syllabary syllabary;
+  Require(translator.dictionary()->primary_table()->GetSyllabary(&syllabary),
+          "Contextual fixture has no syllabary");
+  map<string, SyllableId> ids;
+  SyllableId id = 0;
+  for (const auto& syllable : syllabary)
+    ids.emplace(syllable, id++);
+  auto entry = [&](const string& text, const vector<string>& syllables,
+                   bool abbreviated) {
+    DictEntry result;
+    result.text = text;
+    result.has_abbreviated_selection = abbreviated;
+    for (const auto& syllable : syllables)
+      result.code.push_back(ids.at(syllable));
+    return result;
+  };
+  auto query = [&](const string& input) {
+    context->Clear();
+    context->set_input(input);
+    Segment segment(0, input.size());
+    segment.tags.insert("abc");
+    return translator.Query(input, segment);
+  };
+
+  const string changchang = u8"\u5e38\u5e38";
+  const string congci = u8"\u4ece\u6b64";
+  const string chuncui = u8"\u7eaf\u7cb9";
+  const string chichu = u8"\u5f73\u4e8d";
+
+  auto reordered = query("cc");
+  Require(reordered && reordered->Peek()->text() == changchang &&
+              reordered->Next() && reordered->Peek()->text() == congci &&
+              reordered->Next() && reordered->Peek()->text() == chuncui,
+          "Contextual grammar did not reorder baseline cc candidates");
+
+  Require(translator.user_dict()->UpdateEntry(
+              entry(chichu, {"chi", "chu"}, false), 1) &&
+              translator.user_dict()->UpdateEntry(
+                  entry(congci, {"cong", "ci"}, true), 10) &&
+              translator.user_dict()->UpdateEntry(
+                  entry(changchang, {"chang", "chang"}, true), 8),
+          "Cannot seed contextual exposure entries");
+
+  auto exposed = query("cc");
+  Require(exposed && exposed->Peek()->text() == changchang &&
+              exposed->Next() && exposed->Peek()->text() == chichu &&
+              exposed->Next() && exposed->Peek()->text() == congci &&
+              exposed->Next() && exposed->Peek()->text() == chuncui,
+          "Personal exposure did not align with contextual reordering");
+  size_t occurrences = 1;
+  for (size_t index = 0; exposed->Next() && index < 512; ++index)
+    occurrences += exposed->Peek()->text() == chichu;
+  Require(occurrences == 1, "Contextually exposed phrase duplicated in tail");
 }
 
 void TestAbbreviatedSelectionMetadata() {
@@ -461,6 +735,10 @@ int main(int argc, char** argv) {
     TestFilteredUserEntries(weight_ordered, 2);
     TestPersonalPhraseExposure(weight_ordered, false);
     TestPersonalPhraseExposure(weight_ordered, true);
+    TestSystemWordAbbreviatedExposure(weight_ordered, false);
+    TestSystemWordAbbreviatedExposure(weight_ordered, true);
+    TestSameTextMultiReadingExposure(weight_ordered);
+    TestContextualAbbreviatedExposure(weight_ordered);
   }
   TestAddEntryIfAbsent(user);
   TestDefaultSentenceLimit();
