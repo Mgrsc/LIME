@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.9.8] - 2026-12-06
+
+### Added
+- **Personal Vocabulary & Abbreviated Recall**: Exposed learned personal words and multi-syllable user vocabulary on abbreviated queries, with corrected-prefix first-time phrase construction.
+- **Unified Physical Keyboard Controller**: Added a dedicated `onKeyDown`-driven physical keyboard controller supporting FIFO `1-9` candidate and prediction selection, highlighted Space selection, `-`/`=` and `PageUp`/`PageDown` candidate paging with `1.`–`9.` index labels, Chinese punctuation with symbol pairing, and automatic QWERTY fallback when floating over a T9 preference.
+
+### Fixed
+- **Physical Keyboard Input & Coexistence**: Fixed `1` failing to select candidate 1 during rapid typing or soft-keyboard coexistence, eliminated English double Space/Enter/Arrow dispatch, preserved soft T9 layout when virtual keyboard is shown alongside a physical keyboard, fixed double Pinyin `'` delimiter handling, and moved `InputModeSwitcher.reset()` out of view constructors into `ImeService.onCreate()`.
+- **Candidate Bar Stability**: Stabilized candidate bar item widths across weight transitions, enforced touch targets, and cancelled stale gestures on ViewHolder rebind/recycle.
+
+---
+
 ## [0.9.7] - 2026-11-19
 
 ### Added
