@@ -1,5 +1,6 @@
 package org.bitfennec.lime.inputmethod
 
+import android.view.KeyEvent
 import kotlinx.coroutines.runBlocking
 import org.bitfennec.lime.application.CustomConstant
 import org.bitfennec.lime.core.CandidateListItem
@@ -123,8 +124,20 @@ class EnginePipelineTest {
         val defaultSpaceKey = EngineAction.SpaceKey(1L)
         assertTrue(defaultSpaceKey.insertSpace)
 
-        val dpadCenterSpaceKey = EngineAction.SpaceKey(1L, insertSpace = false)
+        val dpadCenterSpaceKey = EngineAction.SpaceKey(1L, insertSpace = false, selectedIndex = 2)
         assertFalse(dpadCenterSpaceKey.insertSpace)
+        assertEquals(2, dpadCenterSpaceKey.selectedIndex)
+
+        val selectByIndex = EngineAction.SelectCandidateByIndex(
+            index = 0,
+            explicitSelection = true,
+            fallbackKeyCode = KeyEvent.KEYCODE_1,
+            gen = 3L,
+        )
+        assertEquals(0, selectByIndex.index)
+        assertTrue(selectByIndex.explicitSelection)
+        assertEquals(KeyEvent.KEYCODE_1, selectByIndex.fallbackKeyCode)
+        assertEquals(3L, selectByIndex.gen)
 
         val keyEvent = EngineEvent.SendKeyEvent(0L, 66)
         assertEquals(66, keyEvent.keyCode)

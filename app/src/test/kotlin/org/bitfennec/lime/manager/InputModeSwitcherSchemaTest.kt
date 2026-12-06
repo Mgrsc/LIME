@@ -133,6 +133,59 @@ class InputModeSwitcherSchemaTest {
         assertEquals(KeyEvent.META_SHIFT_ON, InputModeSwitcher.resolveSoftKeyMetaState())
     }
 
+    @Test
+    fun physicalKeyboardOverridesT9WithoutMutatingSavedPreferenceAndRestoresOnDisconnect() {
+        AppPrefs.getInstance().internal.pinyinModeRime.setValue(CustomConstant.SCHEMA_ZH_T9)
+        InputModeSwitcher.saveInputMode(InputModeSwitcher.MODE_T9_CHINESE, applyEngine = false)
+        assertEquals(CustomConstant.SCHEMA_ZH_T9, InputModeSwitcher.currentRimeSchema())
+        assertTrue(InputModeSwitcher.isEffectiveChineseT9)
+
+        assertTrue(InputModeSwitcher.applyPhysicalKeyboardActive(true))
+        assertTrue(InputModeSwitcher.isPhysicalKeyboardActive)
+        assertFalse(InputModeSwitcher.isEffectiveChineseT9)
+        assertEquals(CustomConstant.SCHEMA_ZH_QWERTY, InputModeSwitcher.currentRimeSchema())
+        assertEquals(CustomConstant.SCHEMA_ZH_T9, AppPrefs.getInstance().internal.pinyinModeRime.getValue())
+
+        assertTrue(InputModeSwitcher.applyPhysicalKeyboardActive(false))
+        assertFalse(InputModeSwitcher.isPhysicalKeyboardActive)
+        assertTrue(InputModeSwitcher.isEffectiveChineseT9)
+        assertEquals(CustomConstant.SCHEMA_ZH_T9, InputModeSwitcher.currentRimeSchema())
+    }
+
+    @Test
+    fun physicalKeyboardPreservesDoublePinyinAndEnglishSchemas() {
+        AppPrefs.getInstance().internal.pinyinModeRime.setValue(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY)
+        InputModeSwitcher.saveInputMode(InputModeSwitcher.MODE_QWERTY_CHINESE, applyEngine = false)
+
+        assertFalse(InputModeSwitcher.applyPhysicalKeyboardActive(true))
+        assertEquals(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY, InputModeSwitcher.currentRimeSchema())
+
+        InputModeSwitcher.switchModeForUserKey(InputModeSwitcher.USER_KEYCODE_LANG)
+        assertEquals(CustomConstant.SCHEMA_EN, InputModeSwitcher.currentRimeSchema())
+    }
+
+    @Test
+    fun coldStartFirstSessionPreservesPasswordLayoutAndCapitalizationFlags() {
+        InputModeSwitcher.reset()
+        val passwordInfo = EditorInfo().apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        InputModeSwitcher.requestInputWithSkb(passwordInfo, restarting = false)
+        assertEquals(InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_ABC, InputModeSwitcher.skbLayout)
+        assertTrue(InputModeSwitcher.isPassword)
+
+        val capEnglishInfo = EditorInfo().apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS or
+                android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+        }
+        InputModeSwitcher.requestInputWithSkb(capEnglishInfo, restarting = false)
+        assertEquals(InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_ABC, InputModeSwitcher.skbLayout)
+        assertTrue(InputModeSwitcher.isEmailOrUri)
+        assertEquals(InputModeSwitcher.MASK_CASE_CAPS, InputModeSwitcher.mToggleStates.modifiers)
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val map = mutableMapOf<String, Any?>()
 
@@ -154,7 +207,8 @@ class InputModeSwitcherSchemaTest {
             private var clear = false
 
             override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply { pending[key!!] = value }
-            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply { pending[key!!] = values }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor =
+                apply { pending[key!!] = values }
             override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply { pending[key!!] = value }
             override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply { pending[key!!] = value }
             override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply { pending[key!!] = value }

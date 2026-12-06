@@ -39,7 +39,7 @@ import org.bitfennec.lime.utils.dp
 
 /**
  * Candidate keyboard container (expandable dynamic-width flow panel).
- * Displays left pinyin sidebar in T9 mode (InputModeSwitcher.isChineseT9).
+ * Displays left pinyin sidebar in T9 mode (InputModeSwitcher.isEffectiveChineseT9).
  */
 @SuppressLint("ViewConstructor")
 class CandidatesContainer(context: Context, inputView: InputView) : BaseContainer(context, inputView) {
@@ -243,7 +243,7 @@ class CandidatesContainer(context: Context, inputView: InputView) : BaseContaine
                     }
                 }
             }
-            if (InputModeSwitcher.isChineseT9) {
+            if (InputModeSwitcher.isEffectiveChineseT9) {
                 mRVLeftPrefix.visibility = VISIBLE
                 updatePrefixsView()
                 if (shouldResetScroll) {

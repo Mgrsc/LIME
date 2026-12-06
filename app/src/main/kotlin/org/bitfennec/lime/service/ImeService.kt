@@ -13,6 +13,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
+import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -24,6 +25,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputConnection
+import android.widget.Toast
 import android.widget.inline.InlinePresentationSpec
 import androidx.annotation.RequiresApi
 import androidx.lifecycle.Lifecycle
@@ -55,6 +57,7 @@ import org.bitfennec.lime.inputmethod.EngineAction
 import org.bitfennec.lime.inputmethod.EnginePipeline
 import org.bitfennec.lime.inputmethod.EditorSessionKey
 import org.bitfennec.lime.inputmethod.InputPipelineTrace
+import org.bitfennec.lime.inputmethod.PhysicalKeyboardController
 import org.bitfennec.lime.inputmethod.SessionUpdate
 import org.bitfennec.lime.manager.InputModeSwitcher
 import org.bitfennec.lime.core.HandwritingEngine
@@ -162,8 +165,11 @@ class ImeService : InputMethodService(), LifecycleOwner {
         val onCancelled: () -> Unit,
     )
 
-    private var isHardwareKeyboard = false
-    private var isSoftKeyboard = true
+    private var hasPhysicalKeyboard = false
+    private var isFloatingCandidateMode = false
+    private val isHardwareKeyboard: Boolean get() = isFloatingCandidateMode
+    private val isSoftKeyboard: Boolean get() = !isFloatingCandidateMode
+    private val physicalKeyboardController = PhysicalKeyboardController(PhysicalKeyboardHost())
     var isCandidatesViewShown: Boolean = false
         private set
     private var isStylusHandwritingRequested = false
@@ -183,11 +189,8 @@ class ImeService : InputMethodService(), LifecycleOwner {
     private var idleTrimJob: Job? = null
     private val onThemeChangeListener = OnThemeChangeListener { _: Theme? ->
         val update = {
-            if (isHardwareKeyboard) {
-                if (::mCandidateView.isInitialized) mCandidateView.updateTheme()
-            } else {
-                if (::mInputView.isInitialized) mInputView.updateTheme()
-            }
+            if (::mCandidateView.isInitialized) mCandidateView.updateTheme()
+            if (::mInputView.isInitialized) mInputView.updateTheme()
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             update()
@@ -224,6 +227,7 @@ class ImeService : InputMethodService(), LifecycleOwner {
 
     override fun onCreate() {
         super.onCreate()
+        InputModeSwitcher.reset()
         if (lifecycleRegistry.currentState == Lifecycle.State.INITIALIZED) {
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         }
@@ -357,14 +361,21 @@ class ImeService : InputMethodService(), LifecycleOwner {
         }
         mirrorRimeComposition = mirrorComposition
         applyImeWindowSecurity(flags.isPassword)
-        EnginePipeline.send(EngineAction.ApplyEditorPolicy(
-            schema = InputModeSwitcher.currentRimeSchema(),
-        ))
         clearInlineSuggestions()
         DecodingInfo.reset(invalidateSession = false, resetEngine = false)
+        physicalKeyboardController.reset()
         super.onStartInput(editorInfo, restarting)
         handleHardwareKeyboard()
-        if (isHardwareKeyboard && ::mCandidateView.isInitialized) mCandidateView.onStartInput(editorInfo, restarting)
+        if (editorInfo != null) {
+            InputModeSwitcher.requestInputWithSkb(editorInfo, restarting)
+        } else {
+            EnginePipeline.send(EngineAction.ApplyEditorPolicy(
+                schema = InputModeSwitcher.currentRimeSchema(),
+            ))
+        }
+        if (isFloatingCandidateMode && ::mCandidateView.isInitialized) {
+            mCandidateView.onStartInput(restarting)
+        }
     }
 
     override fun onFinishInput() {
@@ -375,7 +386,8 @@ class ImeService : InputMethodService(), LifecycleOwner {
         InputModeSwitcher.leaveTransientHandwritingMode()
         EnginePipeline.invalidateSession()
         clearRimeComposingTracking()
-        if (isSoftKeyboard && ::mInputView.isInitialized) {
+        physicalKeyboardController.reset()
+        if (::mInputView.isInitialized) {
             mInputView.onVoiceCancel()
         }
         DecodingInfo.reset(invalidateSession = false, resetEngine = true)
@@ -390,7 +402,8 @@ class ImeService : InputMethodService(), LifecycleOwner {
         InputModeSwitcher.leaveTransientHandwritingMode()
         EnginePipeline.invalidateSession()
         clearRimeComposingTracking()
-        if (isSoftKeyboard && ::mInputView.isInitialized) {
+        physicalKeyboardController.reset()
+        if (::mInputView.isInitialized) {
             mInputView.onVoiceCancel()
         }
         DecodingInfo.reset(invalidateSession = false, resetEngine = true)
@@ -401,11 +414,17 @@ class ImeService : InputMethodService(), LifecycleOwner {
         ensureWindowLifecycleOwner()
         moveToResumed()
         ImeEnvironment.initData(this@ImeService)
+        if (applyPhysicalKeyboardState(attached = hasPhysicalKeyboard, floating = false)) {
+            EnginePipeline.send(EngineAction.ApplyEditorPolicy(
+                schema = InputModeSwitcher.currentRimeSchema(),
+                clearComposition = false,
+            ))
+        }
         if (ImeEnvironment.keyboardModeFloat) {
             window?.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
         applyImeWindowSecurity(InputModeSwitcher.parseEditorFlags(editorInfo).isPassword)
-        if (isSoftKeyboard && ::mInputView.isInitialized) {
+        if (::mInputView.isInitialized) {
             mInputView.initView(this@ImeService)
             mInputView.onStartInputView(editorInfo, restarting)
         }
@@ -416,7 +435,7 @@ class ImeService : InputMethodService(), LifecycleOwner {
         clearInlineSuggestions()
         cancelModalSession()
         clearStylusHandwritingView()
-        if (isSoftKeyboard && ::mInputView.isInitialized) {
+        if (::mInputView.isInitialized) {
             mInputView.onVoiceCancel()
             if (finishingInput) {
                 mInputView.clearUndoStack()
@@ -432,6 +451,10 @@ class ImeService : InputMethodService(), LifecycleOwner {
         isCandidatesViewShown = true
         ensureWindowLifecycleOwner()
         moveToResumed()
+        ImeEnvironment.initData(this@ImeService)
+        if (::mCandidateView.isInitialized) {
+            mCandidateView.initView()
+        }
         super.onStartCandidatesView(info, restarting)
     }
 
@@ -488,10 +511,17 @@ class ImeService : InputMethodService(), LifecycleOwner {
             ?.capturePanelState()
         super.onConfigurationChanged(newConfig)
         stylusHandwritingRegion.setEmpty()
-        handleHardwareKeyboard(newConfig)
         ImeEnvironment.initData(this@ImeService)
+        val schemaChanged = handleHardwareKeyboard(newConfig)
+        if (schemaChanged) {
+            EnginePipeline.send(EngineAction.ApplyEditorPolicy(
+                schema = InputModeSwitcher.currentRimeSchema(),
+                clearComposition = false,
+            ))
+        }
         if (isSoftKeyboard && ::mInputView.isInitialized) {
             mInputView.initView(this@ImeService)
+            mInputView.setPhysicalKeyboardActive(hasPhysicalKeyboard)
             KeyboardLoaderUtil.instance.clearKeyboardMap()
             KeyboardManager.instance.clearKeyboard()
             KeyboardManager.instance.switchKeyboard()
@@ -507,22 +537,28 @@ class ImeService : InputMethodService(), LifecycleOwner {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (KeyboardManager.instance.currentContainer is TextEditContainer) return super.onKeyDown(keyCode, event)
-        // Pass physical repeat keys or modifier shortcuts (Ctrl/Meta/Shift) to system; Ctrl+Space toggles language
-        return if (0 != event.repeatCount || event.isShiftPressed || event.isMetaPressed) super.onKeyDown(keyCode, event)
-        else if (event.isCtrlPressed && keyCode != KeyEvent.KEYCODE_SPACE) super.onKeyDown(keyCode, event)
-        else if (isSoftKeyboard && isInputViewShown) mInputView.processKeyDown(keyCode, event) || super.onKeyDown(keyCode, event)
-        else if (isHardwareKeyboard && ::mCandidateView.isInitialized && mCandidateView.isShown) mCandidateView.processKeyDown(keyCode, event) || super.onKeyDown(keyCode, event)
-        else super.onKeyDown(keyCode, event)
+        val isSoftFlag = (event.flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+        val device = if (event.deviceId > 0 && !isSoftFlag) InputDevice.getDevice(event.deviceId) else null
+        val isPhysicalAlphabeticDevice = device != null && !device.isVirtual &&
+            device.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+        if (isPhysicalAlphabeticDevice && !hasPhysicalKeyboard) {
+            val floating = !isInputViewShown
+            if (applyPhysicalKeyboardState(attached = true, floating = floating)) {
+                EnginePipeline.send(EngineAction.ApplyEditorPolicy(
+                    schema = InputModeSwitcher.currentRimeSchema(),
+                    clearComposition = false,
+                ))
+            }
+        }
+        if (hasPhysicalKeyboard || isPhysicalAlphabeticDevice || isInputViewShown) {
+            if (physicalKeyboardController.onKeyDown(keyCode, event)) return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        if (KeyboardManager.instance.currentContainer is TextEditContainer) return super.onKeyUp(keyCode, event)
-        return if (0 != event.repeatCount || event.isShiftPressed || event.isMetaPressed) super.onKeyUp(keyCode, event)
-        else if (event.isCtrlPressed && keyCode != KeyEvent.KEYCODE_SPACE) super.onKeyUp(keyCode, event)
-        else if (isSoftKeyboard && isInputViewShown) mInputView.processKeyUp(event) || super.onKeyUp(keyCode, event)
-        else if (isHardwareKeyboard && ::mCandidateView.isInitialized && mCandidateView.isShown) mCandidateView.processKeyUp(event) || super.onKeyUp(keyCode, event)
-        else super.onKeyUp(keyCode, event)
+        if (physicalKeyboardController.onKeyUp(keyCode, event)) return true
+        return super.onKeyUp(keyCode, event)
     }
 
     override fun setInputView(view: View) {
@@ -1199,16 +1235,219 @@ class ImeService : InputMethodService(), LifecycleOwner {
         }
     }
 
-    fun handleHardwareKeyboard(newConfig: Configuration? = null) {
+    fun handleHardwareKeyboard(newConfig: Configuration? = null): Boolean {
         val config = newConfig ?: resources.configuration
-        val hasPhysicalKeyboard = config.keyboard == Configuration.KEYBOARD_QWERTY
-                && config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
-        val forceVirtualKeyboard = getInstance().keyboardSetting.showVirtualKeyboardOnPhysicalKeyboard.getValue()
-        val hardwareKeyboard = !forceVirtualKeyboard && hasPhysicalKeyboard
-        isSoftKeyboard = !hardwareKeyboard
-        isHardwareKeyboard = hardwareKeyboard
-        setCandidatesViewShown(isHardwareKeyboard)
-        currentInputConnection?.requestCursorUpdates(if (isHardwareKeyboard) InputConnection.CURSOR_UPDATE_MONITOR else 0)
+        val detectedPhysical = config.keyboard == Configuration.KEYBOARD_QWERTY &&
+            config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+        val showSoft = onEvaluateInputViewShown()
+        return applyPhysicalKeyboardState(
+            attached = detectedPhysical,
+            floating = detectedPhysical && !showSoft,
+        )
+    }
+
+    private fun applyPhysicalKeyboardState(attached: Boolean, floating: Boolean): Boolean {
+        hasPhysicalKeyboard = attached
+        isFloatingCandidateMode = floating
+        val schemaChanged = InputModeSwitcher.applyPhysicalKeyboardActive(floating)
+        if (::mInputView.isInitialized) {
+            mInputView.setPhysicalKeyboardActive(attached)
+        }
+        setCandidatesViewShown(floating)
+        currentInputConnection?.requestCursorUpdates(
+            if (floating) InputConnection.CURSOR_UPDATE_MONITOR else 0
+        )
+        return schemaChanged
+    }
+
+    private inner class PhysicalKeyboardHost : PhysicalKeyboardController.Host {
+        override val isChineseMode: Boolean
+            get() = InputModeSwitcher.isChinese
+
+        override val isEnglishMode: Boolean
+            get() = InputModeSwitcher.isEnglish
+
+        override val isPasswordField: Boolean
+            get() = InputModeSwitcher.isPassword
+
+        override val isNumberField: Boolean
+            get() = InputModeSwitcher.isNumberSkb
+
+        override val isEmailOrUriField: Boolean
+            get() = InputModeSwitcher.isEmailOrUri
+
+        override val isSymbolPairEnabled: Boolean
+            get() = getInstance().input.symbolPairInput.getValue()
+
+        override val isVoiceModalActive: Boolean
+            get() = isModalModeActive(ModalInputMode.VOICE)
+
+        override val isTextEditMode: Boolean
+            get() = KeyboardManager.instance.currentContainer is TextEditContainer
+
+        override val hasExternalCandidates: Boolean
+            get() = DecodingInfo.hasExternalCandidateSource
+
+        override val isComposingOrPending: Boolean
+            get() = DecodingInfo.hasRimeComposition || EnginePipeline.hasPendingInput
+
+        override val isAssociating: Boolean
+            get() = DecodingInfo.isAssociate && !DecodingInfo.isCandidatesEmpty
+
+        override val highlightedCandidateIndex: Int
+            get() = when {
+                isFloatingCandidateMode && ::mCandidateView.isInitialized ->
+                    mCandidateView.mSkbCandidatesBarView.getActiveCandNo()
+                isInputViewShown && ::mInputView.isInitialized ->
+                    mInputView.getHighlightedCandidateIndex()
+                else -> 0
+            }
+
+        override val pageStartIndex: Int
+            get() = when {
+                isFloatingCandidateMode && ::mCandidateView.isInitialized ->
+                    mCandidateView.mSkbCandidatesBarView.getPageStartIndex()
+                isInputViewShown && ::mInputView.isInitialized ->
+                    mInputView.getCandidatePageStartIndex()
+                else -> 0
+            }
+
+        override fun stepCandidateHighlight(delta: Int) {
+            when {
+                isFloatingCandidateMode && ::mCandidateView.isInitialized ->
+                    mCandidateView.mSkbCandidatesBarView.stepHighlight(delta)
+                isInputViewShown && ::mInputView.isInitialized ->
+                    mInputView.stepCandidateHighlight(delta)
+            }
+        }
+
+        override fun stepCandidatePage(deltaPages: Int) {
+            when {
+                isFloatingCandidateMode && ::mCandidateView.isInitialized ->
+                    mCandidateView.mSkbCandidatesBarView.stepPage(deltaPages)
+                isInputViewShown && ::mInputView.isInitialized ->
+                    mInputView.stepCandidatePage(deltaPages)
+            }
+        }
+
+        override fun resetCandidateNavigation() {
+            if (::mCandidateView.isInitialized) {
+                mCandidateView.mSkbCandidatesBarView.resetNavigation()
+            }
+            if (::mInputView.isInitialized) {
+                mInputView.resetCandidateNavigation()
+            }
+        }
+
+        override fun onLanguageSwitched(commitPendingCandidateIndex: Int?) {
+            if (commitPendingCandidateIndex != null) {
+                if (DecodingInfo.hasExternalCandidateSource) {
+                    chooseExternalCandidate(commitPendingCandidateIndex)
+                } else {
+                    sendSpaceKey(commitPendingCandidateIndex, insertSpace = false)
+                }
+            }
+            InputModeSwitcher.switchModeForUserKey(InputModeSwitcher.USER_KEYCODE_LANG)
+            DecodingInfo.reset(invalidateSession = false, resetEngine = false)
+            resetCandidateNavigation()
+            Toast.makeText(
+                this@ImeService,
+                if (InputModeSwitcher.isEnglish) getString(R.string.ime_mode_english) else getString(R.string.ime_mode_pinyin),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+
+        override fun sendNormalKey(event: KeyEvent) {
+            if (isModalModeActive(ModalInputMode.HANDWRITING)) {
+                cancelModalSession(ModalInputMode.HANDWRITING)
+                if (::mInputView.isInitialized) {
+                    mInputView.endHandwritingSession()
+                }
+            }
+            DecodingInfo.inputAction(event)
+        }
+
+        override fun sendDeleteKey() {
+            if (DecodingInfo.hasExternalCandidateSource && isModalModeActive(ModalInputMode.HANDWRITING)) {
+                if (::mInputView.isInitialized) {
+                    mInputView.handleHandwritingDelete(fallbackToKeyEvent = false)
+                } else {
+                    discardHandwritingCandidates()
+                }
+            } else {
+                DecodingInfo.deleteAction()
+            }
+        }
+
+        override fun sendSpaceKey(selectedIndex: Int, insertSpace: Boolean) {
+            EnginePipeline.send(
+                EngineAction.SpaceKey(
+                    gen = DecodingInfo.nextActionGeneration(),
+                    insertSpace = insertSpace,
+                    selectedIndex = selectedIndex,
+                )
+            )
+        }
+
+        override fun sendEnterKey() {
+            EnginePipeline.send(EngineAction.EnterKey(gen = DecodingInfo.nextActionGeneration()))
+        }
+
+        override fun sendClearComposition() {
+            DecodingInfo.clearComposition()
+        }
+
+        override fun dismissPredictions() {
+            EnginePipeline.send(EngineAction.DismissPredictions(gen = DecodingInfo.nextActionGeneration()))
+            resetCandidateNavigation()
+        }
+
+        override fun resetTemporaryCharCase() {
+            InputModeSwitcher.resetCharCase()
+        }
+
+        override fun sendSelectCandidateByIndex(index: Int, fallbackKeyCode: Int) {
+            EnginePipeline.send(
+                EngineAction.SelectCandidateByIndex(
+                    index = index,
+                    explicitSelection = true,
+                    fallbackKeyCode = fallbackKeyCode,
+                    gen = DecodingInfo.nextActionGeneration(),
+                )
+            )
+        }
+
+        override fun sendCommitThenText(text: String, moveCursorLeft: Boolean) {
+            EnginePipeline.send(
+                EngineAction.CommitThenText(
+                    text = text,
+                    moveCursorLeft = moveCursorLeft,
+                    gen = DecodingInfo.nextActionGeneration(),
+                )
+            )
+        }
+
+        override fun commitText(text: String) {
+            if (DecodingInfo.isAssociate) {
+                EnginePipeline.send(EngineAction.DismissPredictions(gen = DecodingInfo.nextActionGeneration()))
+            }
+            finishComposingText()
+            this@ImeService.commitText(text)
+        }
+
+        override fun sendCursorLeft() {
+            sendCombinationKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+        }
+
+        override fun chooseExternalCandidate(index: Int) {
+            val candidate = DecodingInfo.getCandidate(index)
+            when {
+                isFloatingCandidateMode && ::mCandidateView.isInitialized ->
+                    mCandidateView.chooseAndUpdate(index, candidate, explicitSelection = true)
+                ::mInputView.isInitialized ->
+                    mInputView.chooseAndUpdate(index, candidate, explicitSelection = true)
+            }
+        }
     }
 
     companion object {

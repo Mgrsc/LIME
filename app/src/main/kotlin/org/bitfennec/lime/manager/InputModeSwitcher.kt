@@ -423,8 +423,15 @@ object InputModeSwitcher {
     val isChinese: Boolean
         get() = mInputMode and MASK_LANGUAGE == MASK_LANGUAGE_CN
 
-    val isChineseT9: Boolean
+    private val isChineseT9: Boolean
         get() = mInputMode and (MASK_SKB_LAYOUT or MASK_LANGUAGE) == MODE_T9_CHINESE
+
+    @Volatile
+    var isPhysicalKeyboardActive: Boolean = false
+        private set
+
+    val isEffectiveChineseT9: Boolean
+        get() = isChineseT9 && !isPhysicalKeyboardActive
 
     val isChineseHandWriting: Boolean
         get() = mInputMode and (MASK_SKB_LAYOUT or MASK_LANGUAGE) == MODE_HANDWRITING_CHINESE
@@ -469,12 +476,19 @@ object InputModeSwitcher {
         (KeyboardManager.instance.currentContainer as? InputBaseContainer)?.updateStates()
     }
 
+    fun applyPhysicalKeyboardActive(active: Boolean): Boolean {
+        val previousSchema = if (isChinese || isEnglish) currentRimeSchema() else ""
+        isPhysicalKeyboardActive = active
+        val nextSchema = if (isChinese || isEnglish) currentRimeSchema() else ""
+        return previousSchema != nextSchema
+    }
+
     fun currentRimeSchema(): String = if (isEnglish) {
         CustomConstant.SCHEMA_EN
     } else {
         when (val schema = getInstance().internal.pinyinModeRime.getValue()) {
-            CustomConstant.SCHEMA_ZH_T9,
             CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY -> schema
+            CustomConstant.SCHEMA_ZH_T9 -> if (isPhysicalKeyboardActive) CustomConstant.SCHEMA_ZH_QWERTY else schema
             else -> CustomConstant.SCHEMA_ZH_QWERTY
         }
     }
@@ -511,6 +525,7 @@ object InputModeSwitcher {
      * Resets input mode.
      */
     fun reset() {
+        isPhysicalKeyboardActive = false
         mInputMode = MODE_UNSET
         mRecentLanguageInputMode = MODE_UNSET
         currentEditorFieldFlags = EditorFieldFlags()

@@ -151,7 +151,6 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
 
     init {
         initNavbarBackground(service)
-        InputModeSwitcher.reset()
         mSkbRoot = LayoutInflater.from(context).inflate(R.layout.skb_container, this, false) as RelativeLayout
         addView(mSkbRoot)
         mSkbRoot.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -1023,9 +1022,7 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
 
         if (isHandwritingMode) {
             if (sKey.code == KeyEvent.KEYCODE_DEL) {
-                if (!discardHandwritingCandidates()) {
-                    sendKeyEvent(KeyEvent.KEYCODE_DEL)
-                }
+                handleHandwritingDelete()
                 return
             }
             if (sKey.isUserDefKey) {
@@ -1068,27 +1065,24 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
         }
     }
 
-    fun processKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (service.isModalModeActive(ImeService.ModalInputMode.VOICE)) {
-            return keyCode != KeyEvent.KEYCODE_BACK
+    fun setPhysicalKeyboardActive(active: Boolean) = mSkbCandidatesBarView.setShowPhysicalKeyIndices(active)
+
+    fun stepCandidateHighlight(delta: Int) = mSkbCandidatesBarView.stepHighlight(delta)
+
+    fun stepCandidatePage(deltaPages: Int) = mSkbCandidatesBarView.stepPage(deltaPages)
+
+    fun resetCandidateNavigation() = mSkbCandidatesBarView.resetNavigation()
+
+    fun getHighlightedCandidateIndex(): Int = mSkbCandidatesBarView.getActiveCandNo()
+
+    fun getCandidatePageStartIndex(): Int = mSkbCandidatesBarView.getPageStartIndex()
+
+    fun handleHandwritingDelete(fallbackToKeyEvent: Boolean = true): Boolean {
+        if (!isHandwritingMode) return false
+        if (!discardHandwritingCandidates() && fallbackToKeyEvent) {
+            sendKeyEvent(KeyEvent.KEYCODE_DEL)
         }
-        if (isHandwritingMode) {
-            return when (keyCode) {
-                KeyEvent.KEYCODE_DEL,
-                KeyEvent.KEYCODE_SPACE,
-                KeyEvent.KEYCODE_ENTER,
-                KeyEvent.KEYCODE_DPAD_CENTER -> true
-                else -> false
-            }
-        }
-        if (!service.isInputViewShown) return false
-        if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) return true
-        when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
-            KeyEvent.KEYCODE_APOSTROPHE, KeyEvent.KEYCODE_SPACE,
-            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_BACK -> return true
-        }
-        return false
+        return true
     }
 
     fun processKeyUp(event: KeyEvent): Boolean {
@@ -1098,12 +1092,7 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
         if (isHandwritingMode) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_BACK -> return false
-                KeyEvent.KEYCODE_DEL -> {
-                    if (!discardHandwritingCandidates()) {
-                        sendKeyEvent(KeyEvent.KEYCODE_DEL)
-                    }
-                    return true
-                }
+                KeyEvent.KEYCODE_DEL -> return handleHandwritingDelete()
                 KeyEvent.KEYCODE_SPACE,
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_DPAD_CENTER -> {
@@ -1711,15 +1700,18 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
         selEnd = if (initialEnd >= 0) initialEnd else 0
         expectedSelStart = -1
         expectedSelEnd = -1
-        InputModeSwitcher.requestInputWithSkb(editorInfo, restarting)
+        if (InputModeSwitcher.skbLayout == 0) {
+            InputModeSwitcher.requestInputWithSkb(editorInfo, restarting)
+        }
+        val expectedLayout = InputModeSwitcher.skbLayout
+        if (!restarting || KeyboardManager.instance.currentContainer == null ||
+            KeyboardManager.instance.currentContainer is InputBaseContainer
+        ) {
+            KeyboardManager.instance.switchKeyboard(expectedLayout)
+        }
         if (restarting || KeyboardManager.instance.currentContainer is InputBaseContainer) {
             KeyboardManager.instance.currentContainer?.updateSkbLayout()
-        }
-        if (KeyboardManager.instance.currentContainer == null) {
-            KeyboardManager.instance.switchKeyboard()
-        }
-        if (InputModeSwitcher.isChineseHandWriting) {
-            KeyboardManager.instance.switchKeyboard()
+            (KeyboardManager.instance.currentContainer as? InputBaseContainer)?.updateStates()
         }
         if (!restarting) {
             // P2: Pre-warm voice engine in background if model is ready and not yet initialized

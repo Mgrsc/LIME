@@ -5,7 +5,6 @@ import android.graphics.drawable.GradientDrawable
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -43,7 +42,7 @@ class FloatCandidateBar(context: Context?, attrs: AttributeSet?) : RelativeLayou
     private lateinit var mRVCandidates: RecyclerView    // Candidate RecyclerView
     private lateinit var mCandidatesAdapter: CandidatesBarAdapter
     private lateinit var candidatesData: LinearLayout // Candidate container
-    private var activeCandNo:Int = 0
+    private val navigation = CandidateNavigationState()
     private var predictionDeletePopup: PopupWindow? = null
     private val loadMoreTask = Runnable { checkAndLoadMoreCandidates(mRVCandidates) }
     private var lastFlowState: EngineState? = null
@@ -54,7 +53,7 @@ class FloatCandidateBar(context: Context?, attrs: AttributeSet?) : RelativeLayou
 
     fun initialize(cvListener: CandidateViewListener) {
         mCvListener = cvListener
-        mFloatCandidateBarWidth = (if(ImeEnvironment.isLandscape)ImeEnvironment.screenHeight else ImeEnvironment.screenWidth) - dp(40)
+        mFloatCandidateBarWidth = computeBarWidth()
         initCandidateView()
     }
 
@@ -116,6 +115,7 @@ class FloatCandidateBar(context: Context?, attrs: AttributeSet?) : RelativeLayou
         candidatesData.layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, candidatesHeight)
         candidatesData.addView(mRVCandidates, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, candidatesHeight, 1f))
         mComposingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, ImeEnvironment.composingTextSize)
+        mCandidatesAdapter.setPageIndexStart(navigation.pageStartIndex)
         mCandidatesAdapter.notifyChanged()
     }
 
@@ -207,14 +207,23 @@ class FloatCandidateBar(context: Context?, attrs: AttributeSet?) : RelativeLayou
             return
         }
         mComposingView.text = composing
-        if (hideCandidates || candidates.isEmpty()) {
+        if (hideCandidates || (candidates.isEmpty() && !isComposing)) {
             this.visibility = GONE
         } else {
             this.visibility = VISIBLE
         }
-        activeCandNo = 0
-        if (mCandidatesAdapter.setCandidates(if (hideCandidates) emptyList() else candidates, activeCandNo)) {
-            mRVCandidates.scrollToPosition(0)
+        val effectiveCandidates = if (hideCandidates) emptyList() else candidates
+        val sync = navigation.sync(
+            sessionId = sessionId,
+            candidateRevision = engineState.candidateRevision,
+            candidateCount = effectiveCandidates.size,
+            hasNextPage = engineState.hasNextCandidatePage,
+        )
+        mCandidatesAdapter.setPageIndexStart(navigation.pageStartIndex)
+        val resetScroll = mCandidatesAdapter.setCandidates(effectiveCandidates, navigation.selectedIndex + 1)
+        val scrollTarget = sync.scrollToIndex ?: if (resetScroll && !sync.isContinuation) 0 else null
+        if (scrollTarget != null) {
+            mRVCandidates.layoutManager?.scrollToPosition(scrollTarget)
         }
         updatePaginationCallback()
         if (skipUnchanged) {
@@ -226,34 +235,43 @@ class FloatCandidateBar(context: Context?, attrs: AttributeSet?) : RelativeLayou
         }
     }
 
-    /**
-     * Updates highlighted candidate.
-     */
-    fun updateActiveCandidateNo(keyCode: Int) {
-        if (!DecodingInfo.isCandidatesEmpty) {
-            when(keyCode){
-                KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    if(--activeCandNo <= 0) activeCandNo = 0
-                }
-                KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if(++activeCandNo > DecodingInfo.candidateSize) activeCandNo = DecodingInfo.candidateSize
-                }
-            }
-            mCandidatesAdapter.setCandidates(DecodingInfo.candidates, activeCandNo)
-            mRVCandidates.layoutManager?.scrollToPosition(if(activeCandNo - 1 > 0) activeCandNo - 1 else 0 )
+    fun stepHighlight(delta: Int) {
+        val state = EnginePipeline.stateFlow.value
+        val result = navigation.stepHighlight(delta, DecodingInfo.candidateSize, state.hasNextCandidatePage)
+        if (result.changed) {
+            mCandidatesAdapter.setPageIndexStart(navigation.pageStartIndex)
+            mCandidatesAdapter.activeCandidates(navigation.selectedIndex + 1)
+            result.scrollToIndex?.let { mRVCandidates.layoutManager?.scrollToPosition(it) }
+        }
+        if (result.requestMore) {
+            DecodingInfo.requestMoreExpandedCandidates()
         }
     }
 
-    fun getActiveCandNo():Int {
-        return if(activeCandNo > 0) activeCandNo - 1 else 0
+    fun stepPage(deltaPages: Int) {
+        val state = EnginePipeline.stateFlow.value
+        val result = navigation.stepPage(deltaPages, DecodingInfo.candidateSize, state.hasNextCandidatePage)
+        if (result.changed) {
+            mCandidatesAdapter.setPageIndexStart(navigation.pageStartIndex)
+            mCandidatesAdapter.activeCandidates(navigation.selectedIndex + 1)
+            result.scrollToIndex?.let { mRVCandidates.layoutManager?.scrollToPosition(it) }
+        }
+        if (result.requestMore) {
+            DecodingInfo.requestMoreExpandedCandidates()
+        }
     }
 
-    /**
-     * Whether candidate selection action occurred.
-     */
-    fun isActiveCand():Boolean {
-        return activeCandNo > 0
+    fun resetNavigation() {
+        navigation.reset()
+        if (::mCandidatesAdapter.isInitialized) {
+            mCandidatesAdapter.setPageIndexStart(0)
+            mCandidatesAdapter.activeCandidates(1)
+        }
     }
+
+    fun getPageStartIndex(): Int = navigation.pageStartIndex
+
+    fun getActiveCandNo(): Int = navigation.selectedIndex
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val heightMeasure = MeasureSpec.makeMeasureSpec(ImeEnvironment.hardwareCandidatesAreaHeight, MeasureSpec.EXACTLY)
@@ -263,6 +281,7 @@ class FloatCandidateBar(context: Context?, attrs: AttributeSet?) : RelativeLayou
 
     // Refresh theme styling
     fun updateTheme(textColor: Int) {
+        mFloatCandidateBarWidth = computeBarWidth()
         initCandidateView()
         mComposingView.setTextColor(textColor)
         val drawable = GradientDrawable()
@@ -272,5 +291,12 @@ class FloatCandidateBar(context: Context?, attrs: AttributeSet?) : RelativeLayou
         drawable.setCornerRadius(cornerRadiusInPx)
         background = drawable
         mCandidatesAdapter.notifyChanged()
+    }
+
+    companion object {
+        fun computeBarWidth(): Int {
+            val baseWidth = if (ImeEnvironment.isLandscape) ImeEnvironment.screenHeight else ImeEnvironment.screenWidth
+            return (baseWidth - dp(40)).coerceAtLeast(dp(120))
+        }
     }
 }

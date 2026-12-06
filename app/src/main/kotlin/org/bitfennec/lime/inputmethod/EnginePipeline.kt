@@ -136,8 +136,18 @@ sealed interface SessionUpdate {
 sealed interface EngineAction {
     data class NormalKey(val event: KeyEvent, val gen: Long = 0L) : EngineAction
     data class DeleteKey(val gen: Long = 0L) : EngineAction
-    data class SpaceKey(val gen: Long = 0L, val insertSpace: Boolean = true) : EngineAction
+    data class SpaceKey(
+        val gen: Long = 0L,
+        val insertSpace: Boolean = true,
+        val selectedIndex: Int = 0,
+    ) : EngineAction
     data class EnterKey(val gen: Long = 0L) : EngineAction
+    data class SelectCandidateByIndex(
+        val index: Int,
+        val explicitSelection: Boolean = true,
+        val fallbackKeyCode: Int = 0,
+        val gen: Long = 0L,
+    ) : EngineAction
     data class MoveCompositionCursor(
         val targetIndex: Int,
         val gen: Long = 0L,
@@ -469,6 +479,9 @@ object EnginePipeline {
     val currentSessionId: Long
         get() = sessionCounter.get()
 
+    val hasPendingInput: Boolean
+        get() = pendingActions.get() > 0
+
     fun send(action: EngineAction): Boolean {
         synchronized(enqueueLock) {
             val tracksInput = tracksInput(action)
@@ -514,6 +527,30 @@ object EnginePipeline {
 
     internal suspend fun <T> readState(block: (EngineState) -> T): T? =
         enqueueMaintenance(invalidateCurrentSession = false) { block(_stateFlow.value) }
+
+    @androidx.annotation.VisibleForTesting
+    internal suspend fun setAssociationStateForTesting(
+        sessionId: Long,
+        candidates: List<CandidateListItem>,
+    ) {
+        enqueueMaintenance(invalidateCurrentSession = false) {
+            RimeEngine.setAssociationCandidates(candidates)
+            val state = EngineState(
+                candidates = candidates,
+                candidateRevision = ++predictionCandidateRevision,
+                isFinish = true,
+                isAssociate = true,
+                stripMode = CandidateStripMode.PREDICT,
+                sessionId = sessionId,
+                engineReady = true,
+            )
+            synchronized(enqueueLock) {
+                if (sessionId == sessionCounter.get()) {
+                    _stateFlow.value = state
+                }
+            }
+        }
+    }
 
     private suspend fun <T> enqueueMaintenance(invalidateCurrentSession: Boolean, block: () -> T): T? {
         val completion = CompletableDeferred<Any?>()
@@ -611,6 +648,7 @@ object EnginePipeline {
         is EngineAction.CommitThenKey,
         is EngineAction.CommitThenText,
         is EngineAction.SelectCandidate,
+        is EngineAction.SelectCandidateByIndex,
         is EngineAction.DeleteCandidate,
         is EngineAction.SelectPrefix,
         is EngineAction.SelectAssociation,
@@ -666,7 +704,17 @@ object EnginePipeline {
                 }
                 is EngineAction.SpaceKey -> {
                     cancelPendingPredictTasks()
-                    processSpaceKey(sessionId, action.gen, action.insertSpace)
+                    processSpaceKey(sessionId, action.gen, action.insertSpace, action.selectedIndex)
+                }
+                is EngineAction.SelectCandidateByIndex -> {
+                    cancelPendingPredictTasks()
+                    processSelectCandidateByIndex(
+                        sessionId = sessionId,
+                        index = action.index,
+                        explicitSelection = action.explicitSelection,
+                        fallbackKeyCode = action.fallbackKeyCode,
+                        gen = action.gen,
+                    )
                 }
                 is EngineAction.EnterKey -> {
                     cancelPendingPredictTasks()
@@ -721,14 +769,7 @@ object EnginePipeline {
                 }
                 is EngineAction.SelectAssociation -> {
                     cancelPendingPredictTasks()
-                    val commit = RimeEngine.selectAssociation(action.index)
-                    RimeEngine.reset()
-                    emitRimeSnapshot(sessionId, null)
-                    recordDecodedCommit(sessionId, commit)
-                    publishCurrentState(sessionId, gen = action.gen)
-                    if (commit.isNotEmpty()) {
-                        emitEvent(EngineEvent.CommitText(sessionId, commit))
-                    }
+                    commitAssociationCandidate(sessionId, action.index, action.gen)
                 }
                 is EngineAction.ApplyAssociation -> {
                     val matches = PredictRequestValidator.acceptsTypeA(
@@ -998,7 +1039,67 @@ object EnginePipeline {
 
     private fun isSymbolPanel(): Boolean = KeyboardManager.instance.currentContainer is SymbolContainer
 
-    private suspend fun processSpaceKey(sessionId: Long, gen: Long, insertSpace: Boolean) {
+    private suspend fun processSelectCandidateByIndex(
+        sessionId: Long,
+        index: Int,
+        explicitSelection: Boolean,
+        fallbackKeyCode: Int,
+        gen: Long,
+    ) {
+        val state = _stateFlow.value
+        if (!RimeEngine.isFinish() && !state.isAssociate) {
+            if (index < 0) return
+            while (index >= RimeEngine.showCandidates.size && RimeEngine.hasNextCandidatePage) {
+                if (RimeEngine.getNextExpandedCandidates().isEmpty()) break
+            }
+            if (index !in RimeEngine.showCandidates.indices) {
+                publishCurrentState(sessionId, gen = gen)
+                return
+            }
+            val commit = RimeEngine.selectCandidate(
+                index,
+                explicitSelection = explicitSelection,
+                expectedRevision = RimeEngine.candidateRevision,
+            ) ?: run {
+                refreshRimeState(sessionId, gen)
+                return
+            }
+            emitRimeSnapshot(sessionId, commit)
+            publishCurrentState(sessionId, gen = gen)
+            if (!commit.isNullOrEmpty()) {
+                val canPredict = canPredict()
+                if (canPredict) {
+                    recordDecodedCommit(sessionId, commit)
+                }
+                if (canPredict && RimeEngine.isFinish()) {
+                    launchPredict(sessionId, commit, gen)
+                }
+            }
+        } else if (state.isAssociate && RimeEngine.showCandidates.isNotEmpty()) {
+            if (index !in RimeEngine.showCandidates.indices) return
+            commitAssociationCandidate(sessionId, index, gen)
+        } else if (fallbackKeyCode != 0) {
+            emitEvent(EngineEvent.SendKeyEvent(sessionId, fallbackKeyCode))
+        }
+    }
+
+    private suspend fun commitAssociationCandidate(sessionId: Long, index: Int, gen: Long) {
+        val commit = RimeEngine.selectAssociation(index)
+        RimeEngine.reset()
+        emitRimeSnapshot(sessionId, null)
+        recordDecodedCommit(sessionId, commit)
+        publishCurrentState(sessionId, gen = gen)
+        if (commit.isNotEmpty()) {
+            emitEvent(EngineEvent.CommitText(sessionId, commit))
+        }
+    }
+
+    private suspend fun processSpaceKey(
+        sessionId: Long,
+        gen: Long,
+        insertSpace: Boolean,
+        selectedIndex: Int = 0,
+    ) {
         val state = _stateFlow.value
         if (!RimeEngine.isFinish() && !state.isAssociate) {
             val hasCandidates = RimeEngine.showCandidates.isNotEmpty()
@@ -1006,8 +1107,16 @@ object EnginePipeline {
             val composition = if (RimeEngine.isEnglishSchema()) {
                 RimeEngine.rawCompositionText()
             } else if (hasCandidates) {
+                if (selectedIndex > 0) {
+                    while (selectedIndex >= RimeEngine.showCandidates.size && RimeEngine.hasNextCandidatePage) {
+                        if (RimeEngine.getNextExpandedCandidates().isEmpty()) break
+                    }
+                }
+                val effectiveIndex = if (selectedIndex in RimeEngine.showCandidates.indices) selectedIndex else 0
                 RimeEngine.selectCandidate(
-                    0, explicitSelection = false, expectedRevision = RimeEngine.candidateRevision,
+                    effectiveIndex,
+                    explicitSelection = effectiveIndex > 0,
+                    expectedRevision = RimeEngine.candidateRevision,
                 ) ?: run {
                     refreshRimeState(sessionId, gen)
                     return
@@ -1035,13 +1144,8 @@ object EnginePipeline {
                 }
             }
         } else if (state.isAssociate && RimeEngine.showCandidates.isNotEmpty()) {
-            val commit = RimeEngine.selectAssociation(0)
-            RimeEngine.reset()
-            recordDecodedCommit(sessionId, commit)
-            publishCurrentState(sessionId, gen = gen)
-            if (commit.isNotEmpty()) {
-                emitEvent(EngineEvent.CommitText(sessionId, commit))
-            }
+            val effectiveIndex = if (selectedIndex in RimeEngine.showCandidates.indices) selectedIndex else 0
+            commitAssociationCandidate(sessionId, effectiveIndex, gen)
         } else {
             emitEvent(EngineEvent.SendKeyEvent(sessionId, if (insertSpace) KeyEvent.KEYCODE_SPACE else KeyEvent.KEYCODE_DPAD_CENTER))
         }
@@ -1195,6 +1299,7 @@ object EnginePipeline {
         is EngineAction.CommitThenKey -> gen
         is EngineAction.CommitThenText -> gen
         is EngineAction.SelectCandidate -> gen
+        is EngineAction.SelectCandidateByIndex -> gen
         is EngineAction.DeleteCandidate -> gen
         is EngineAction.SelectPrefix -> gen
         is EngineAction.SelectAssociation -> gen
@@ -1222,6 +1327,7 @@ object EnginePipeline {
         is EngineAction.CommitThenKey -> "commit_then_key"
         is EngineAction.CommitThenText -> "commit_then_text"
         is EngineAction.SelectCandidate -> "select_candidate"
+        is EngineAction.SelectCandidateByIndex -> "select_candidate_by_index"
         is EngineAction.DeleteCandidate -> "delete_candidate"
         is EngineAction.SelectPrefix -> "select_prefix"
         is EngineAction.SelectAssociation -> "select_association"

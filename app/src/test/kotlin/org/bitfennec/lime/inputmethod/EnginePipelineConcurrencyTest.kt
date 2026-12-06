@@ -287,4 +287,77 @@ class EnginePipelineConcurrencyTest {
         assertEquals(android.view.KeyEvent.KEYCODE_SPACE, keyEvents[0].keyCode)
         assertEquals(android.view.KeyEvent.KEYCODE_DPAD_CENTER, keyEvents[1].keyCode)
     }
+
+    @Test
+    fun testIdleSelectCandidateByIndexForwardsFallbackKeyEvent() = runBlocking {
+        EnginePipeline.beginSession()
+        val sid = EnginePipeline.currentSessionId
+        val updates = mutableListOf<SessionUpdate>()
+        val job = launch {
+            EnginePipeline.updates.collect { updates.add(it) }
+        }
+        kotlinx.coroutines.yield()
+
+        EnginePipeline.send(
+            EngineAction.SelectCandidateByIndex(
+                index = 0,
+                explicitSelection = true,
+                fallbackKeyCode = android.view.KeyEvent.KEYCODE_1,
+            )
+        )
+
+        delay(100)
+        job.cancel()
+
+        val keyEvents = updates
+            .filterIsInstance<SessionUpdate.Event>()
+            .map(SessionUpdate.Event::event)
+            .filterIsInstance<EngineEvent.SendKeyEvent>()
+        assertEquals(1, keyEvents.size)
+        assertEquals(sid, keyEvents[0].sessionId)
+        assertEquals(android.view.KeyEvent.KEYCODE_1, keyEvents[0].keyCode)
+    }
+
+    @Test
+    fun testSelectCandidateByIndexAndSpaceKeyCommitSelectedAssociationCandidate() = runBlocking {
+        val sid = EnginePipeline.beginSession()
+        val predictions = listOf(
+            CandidateListItem("", "吗"),
+            CandidateListItem("", "呢"),
+        )
+        val updates = mutableListOf<SessionUpdate>()
+        val job = launch {
+            EnginePipeline.updates.collect { updates.add(it) }
+        }
+        kotlinx.coroutines.yield()
+
+        EnginePipeline.setAssociationStateForTesting(sid, predictions)
+        EnginePipeline.send(
+            EngineAction.SelectCandidateByIndex(
+                index = 9,
+                explicitSelection = true,
+                fallbackKeyCode = android.view.KeyEvent.KEYCODE_9,
+            )
+        )
+        EnginePipeline.send(
+            EngineAction.SelectCandidateByIndex(
+                index = 1,
+                explicitSelection = true,
+                fallbackKeyCode = android.view.KeyEvent.KEYCODE_2,
+            )
+        )
+        EnginePipeline.setAssociationStateForTesting(sid, predictions)
+        EnginePipeline.send(EngineAction.SpaceKey(insertSpace = true, selectedIndex = 1))
+        EnginePipeline.readState { Unit }
+        kotlinx.coroutines.yield()
+        job.cancel()
+
+        val events = updates.filterIsInstance<SessionUpdate.Event>().map(SessionUpdate.Event::event)
+        val commits = events.filterIsInstance<EngineEvent.CommitText>()
+        val keyEvents = events.filterIsInstance<EngineEvent.SendKeyEvent>()
+        assertTrue(keyEvents.isEmpty())
+        assertEquals(2, commits.size)
+        assertEquals("呢", commits[0].text)
+        assertEquals("呢", commits[1].text)
+    }
 }

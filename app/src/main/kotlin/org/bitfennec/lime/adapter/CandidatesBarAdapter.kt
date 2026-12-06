@@ -28,6 +28,7 @@ import org.bitfennec.lime.keyboard.container.HandwritingContainer
 import org.bitfennec.lime.manager.InputModeSwitcher
 import org.bitfennec.lime.core.CandidateListItem
 import org.bitfennec.lime.environment.ImeEnvironment
+import org.bitfennec.lime.inputmethod.PhysicalKeyboardController
 import org.bitfennec.lime.inputmethod.calc.CalcResult.Companion.COMMENT_ERROR
 import kotlin.math.ceil
 
@@ -42,6 +43,7 @@ class CandidatesBarAdapter(context: Context?) :
     private var mOnItemClickListener: ((View, Int, CandidateListItem) -> Unit)? = null
     private var mOnItemLongClickListener: ((View, Int, CandidateListItem) -> Unit)? = null
     private var mActiveCandNo: Int = 0
+    private var pageIndexStart: Int = -1
     private var mCandidatesList: List<CandidateListItem> = emptyList()
     var previewTheme: Theme? = null
     private val theme: Theme get() = previewTheme ?: activeTheme
@@ -115,13 +117,14 @@ class CandidatesBarAdapter(context: Context?) :
             holder.textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, candidateTextSize)
         }
 
-        holder.textView.text = candidateText.format(cand.text, holder.textView.paint)
+        val displayText = formatDisplayText(position, cand.text)
+        holder.textView.text = candidateText.format(displayText, holder.textView.paint)
         val measurementPaint = TextPaint(holder.textView.paint)
         holder.textView.minWidth = ceil(listOf(LimeTypefaces.regular, LimeTypefaces.medium).maxOf { face ->
             measurementPaint.typeface = face
             maxOf(
                 Layout.getDesiredWidth(holder.textView.text, measurementPaint),
-                Layout.getDesiredWidth(candidateText.format(cand.text, measurementPaint), measurementPaint),
+                Layout.getDesiredWidth(candidateText.format(displayText, measurementPaint), measurementPaint),
             ).toDouble()
         }).toInt() + holder.textView.compoundPaddingLeft + holder.textView.compoundPaddingRight
         holder.itemView.contentDescription = holder.itemView.context.getString(
@@ -250,6 +253,34 @@ class CandidatesBarAdapter(context: Context?) :
         mCandidatesList = ArrayList(newList)
         diffResult.dispatchUpdatesTo(this)
         return resetScroll
+    }
+
+    fun setPageIndexStart(start: Int) {
+        if (pageIndexStart == start) return
+        val previous = pageIndexStart
+        pageIndexStart = start
+        val count = itemCount
+        if (count <= 0) return
+        val pageSize = PhysicalKeyboardController.CANDIDATE_PAGE_SIZE
+        if (previous >= 0 && previous < count) {
+            val prevEnd = minOf(count, previous + pageSize)
+            notifyItemRangeChanged(previous, prevEnd - previous)
+        }
+        if (start >= 0 && start < count) {
+            val newEnd = minOf(count, start + pageSize)
+            notifyItemRangeChanged(start, newEnd - start)
+        }
+    }
+
+    private fun formatDisplayText(position: Int, text: String): String {
+        val start = pageIndexStart
+        if (start < 0) return text
+        val end = start + PhysicalKeyboardController.CANDIDATE_PAGE_SIZE
+        return if (position in start until end) {
+            "${position - start + 1}. $text"
+        } else {
+            text
+        }
     }
 
     fun notifyChanged() {

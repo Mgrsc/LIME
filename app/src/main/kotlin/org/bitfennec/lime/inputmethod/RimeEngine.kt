@@ -91,7 +91,7 @@ object RimeEngine {
         if (schema == CustomConstant.SCHEMA_EN && isFinish()) {
             englishStartedWithCapsLock = event.metaState and KeyEvent.META_CAPS_LOCK_ON != 0
         }
-        val isT9 = InputModeSwitcher.isChineseT9 || schema == CustomConstant.SCHEMA_ZH_T9
+        val isT9 = isT9Schema(schema)
         val rimeKeyChar = when {
             isT9 && keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> t9KeyCode(keyCode)
             isT9 && keyCode in KeyEvent.KEYCODE_2..KeyEvent.KEYCODE_9 -> {
@@ -208,7 +208,7 @@ object RimeEngine {
         val schema = getCurrentRimeSchema()
         return if (schema == CustomConstant.SCHEMA_EN) {
             rawInput
-        } else if (schema == CustomConstant.SCHEMA_ZH_T9 || InputModeSwitcher.isChineseT9) {
+        } else if (isT9Schema(schema)) {
             showComposition.replace("'", "").lowercase(Locale.ROOT).ifEmpty { rawInput }
         } else {
             compositionLiteralText.ifEmpty { rawInput }.filterNot { it == '\'' || it.isWhitespace() }
@@ -232,7 +232,7 @@ object RimeEngine {
         literalText: String = rawInput,
     ): String = if (schema == CustomConstant.SCHEMA_EN) {
         rawCompositionPreedit
-    } else if (schema == CustomConstant.SCHEMA_ZH_T9 || InputModeSwitcher.isChineseT9) {
+    } else if (isT9Schema(schema)) {
         val candidate = showComposition.replace("'", "").lowercase(Locale.ROOT)
         if (candidate.isNotEmpty() && candidate.all { it in 'a'..'z' }) {
             candidate
@@ -395,6 +395,9 @@ object RimeEngine {
 
     fun matchesComposition(revision: Long?): Boolean =
         revision == null || revision == compositionPresentation.revision
+
+    private fun isT9Schema(schema: String): Boolean =
+        schema == CustomConstant.SCHEMA_ZH_T9 || InputModeSwitcher.isEffectiveChineseT9
 
     fun isEnglishSchema(): Boolean = getCurrentRimeSchema() == CustomConstant.SCHEMA_EN
 

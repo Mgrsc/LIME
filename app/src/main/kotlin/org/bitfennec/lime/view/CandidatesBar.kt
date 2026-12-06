@@ -10,7 +10,6 @@ import android.graphics.drawable.RippleDrawable
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.View
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -28,6 +27,7 @@ import org.bitfennec.lime.prefs.InputFeedbacks.HapticEvent
 import org.bitfennec.lime.R
 import org.bitfennec.lime.adapter.CandidatesBarAdapter
 import org.bitfennec.lime.adapter.CandidatesMenuAdapter
+import org.bitfennec.lime.candidate.CandidateNavigationState
 import org.bitfennec.lime.candidate.CandidateViewListener
 import org.bitfennec.lime.data.menuSkbFunsPreset
 import org.bitfennec.lime.data.theme.Theme
@@ -78,7 +78,8 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
     private lateinit var mRVContainerMenu:RecyclerView   // Candidate menu RecyclerView
     private lateinit var mCandidatesMenuAdapter: CandidatesMenuAdapter
     private lateinit var candidatesData: LinearLayout // Candidate container
-    private var activeCandNo:Int = 0
+    private val navigation = CandidateNavigationState()
+    private var showPhysicalKeyIndices: Boolean = false
     private var cachedBarMenus: List<SkbFunItem>? = null
     private var barMenuLoadJob: Job? = null
     private var barMenuGeneration = 0L
@@ -341,6 +342,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         }
 
         configureCandidateLayout(force = true)
+        mCandidatesAdapter.setPageIndexStart(if (showPhysicalKeyIndices) navigation.pageStartIndex else -1)
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
@@ -662,8 +664,10 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
 
     fun clearComposingSynchronous() {
         lastFlowState = null
+        navigation.reset(clearRendered = true)
         mPreeditView.clearSynchronous()
         setSlot(resolveSlot())
+        mCandidatesAdapter.setPageIndexStart(if (showPhysicalKeyIndices) 0 else -1)
         mCandidatesAdapter.setCandidates(emptyList(), 0)
         mCandidatesMenuAdapter.notifyChanged()
     }
@@ -705,13 +709,18 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         mPreeditView.updateVisibility(isComposing, usesHandwritingCandidateLayout)
         mCandidatesMenuAdapter.isEditMode = (container as? SettingsContainer)?.isCustomDragMode() == true
         setSlot(resolveSlot())
-        activeCandNo = 0
-        if (mCandidatesAdapter.setCandidates(
-                if (InputModeSwitcher.isPassword) emptyList() else DecodingInfo.candidates,
-                activeCandNo,
-            )
-        ) {
-            mRVCandidates.scrollToPosition(0)
+        val effectiveCandidates = if (InputModeSwitcher.isPassword) emptyList() else DecodingInfo.candidates
+        val sync = navigation.sync(
+            sessionId = sessionId,
+            candidateRevision = engineState.candidateRevision,
+            candidateCount = effectiveCandidates.size,
+            hasNextPage = engineState.hasNextCandidatePage,
+        )
+        mCandidatesAdapter.setPageIndexStart(if (showPhysicalKeyIndices) navigation.pageStartIndex else -1)
+        val resetScroll = mCandidatesAdapter.setCandidates(effectiveCandidates, navigation.selectedIndex + 1)
+        val scrollTarget = sync.scrollToIndex ?: if (resetScroll && !sync.isContinuation) 0 else null
+        if (scrollTarget != null) {
+            mRVCandidates.layoutManager?.scrollToPosition(scrollTarget)
         }
         updatePaginationCallback()
         if (skipUnchanged) {
@@ -815,34 +824,51 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         }
     }
 
-    /**
-     * Updates highlighted candidate.
-     */
-    fun updateActiveCandidateNo(keyCode: Int) {
-        if (!DecodingInfo.isCandidatesEmpty) {
-            when(keyCode){
-                KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    if(--activeCandNo <= 0) activeCandNo = 0
-                }
-                KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if(++activeCandNo > DecodingInfo.candidateSize) activeCandNo = DecodingInfo.candidateSize
-                }
-            }
-            mCandidatesAdapter.activeCandidates(activeCandNo)
-            mRVCandidates.layoutManager?.scrollToPosition(if(activeCandNo - 1 > 0) activeCandNo - 1 else 0 )
+    fun setShowPhysicalKeyIndices(enabled: Boolean) {
+        if (showPhysicalKeyIndices == enabled) return
+        showPhysicalKeyIndices = enabled
+        if (::mCandidatesAdapter.isInitialized) {
+            mCandidatesAdapter.setPageIndexStart(if (enabled) navigation.pageStartIndex else -1)
         }
     }
 
-    fun getActiveCandNo():Int {
-        return if(activeCandNo > 0) activeCandNo -1 else 0
+    fun stepHighlight(delta: Int) {
+        val state = EnginePipeline.stateFlow.value
+        val result = navigation.stepHighlight(delta, DecodingInfo.candidateSize, state.hasNextCandidatePage)
+        if (result.changed) {
+            mCandidatesAdapter.setPageIndexStart(if (showPhysicalKeyIndices) navigation.pageStartIndex else -1)
+            mCandidatesAdapter.activeCandidates(navigation.selectedIndex + 1)
+            result.scrollToIndex?.let { mRVCandidates.layoutManager?.scrollToPosition(it) }
+        }
+        if (result.requestMore) {
+            DecodingInfo.requestMoreExpandedCandidates()
+        }
     }
 
-    /**
-     * Whether candidate selection action occurred.
-     */
-    fun isActiveCand():Boolean {
-        return activeCandNo > 0
+    fun stepPage(deltaPages: Int) {
+        val state = EnginePipeline.stateFlow.value
+        val result = navigation.stepPage(deltaPages, DecodingInfo.candidateSize, state.hasNextCandidatePage)
+        if (result.changed) {
+            mCandidatesAdapter.setPageIndexStart(if (showPhysicalKeyIndices) navigation.pageStartIndex else -1)
+            mCandidatesAdapter.activeCandidates(navigation.selectedIndex + 1)
+            result.scrollToIndex?.let { mRVCandidates.layoutManager?.scrollToPosition(it) }
+        }
+        if (result.requestMore) {
+            DecodingInfo.requestMoreExpandedCandidates()
+        }
     }
+
+    fun resetNavigation() {
+        navigation.reset()
+        if (::mCandidatesAdapter.isInitialized) {
+            mCandidatesAdapter.setPageIndexStart(if (showPhysicalKeyIndices) 0 else -1)
+            mCandidatesAdapter.activeCandidates(1)
+        }
+    }
+
+    fun getPageStartIndex(): Int = navigation.pageStartIndex
+
+    fun getActiveCandNo(): Int = navigation.selectedIndex
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val heightMeasure = MeasureSpec.makeMeasureSpec(ImeEnvironment.heightForCandidatesArea, MeasureSpec.EXACTLY)
