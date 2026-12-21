@@ -203,11 +203,9 @@ class ImeService : InputMethodService(), LifecycleOwner {
         if (isInputViewShown && isSoftKeyboard && getInstance().clipboard.clipboardSuggestion.getValue() && !InputModeSwitcher.isPrivateOrSensitive) {
             if (::mInputView.isInitialized) {
                 if (value.isNotBlank()) {
-                    if (KeyboardManager.instance.currentContainer is ClipBoardContainer
-                        && (KeyboardManager.instance.currentContainer as ClipBoardContainer).getMenuMode() == SkbMenuMode.ClipBoard
-                    ) {
-                        (KeyboardManager.instance.currentContainer as ClipBoardContainer).showClipBoardView()
-                    } else {
+                    val isClipboardOpen = KeyboardManager.instance.currentContainer is ClipBoardContainer &&
+                        (KeyboardManager.instance.currentContainer as ClipBoardContainer).getMenuMode() == SkbMenuMode.ClipBoard
+                    if (!isClipboardOpen) {
                         mInputView.showClipboardSuggestion(value)
                     }
                 } else {

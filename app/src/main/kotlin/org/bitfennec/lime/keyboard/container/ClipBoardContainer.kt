@@ -319,6 +319,7 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
     }
 
     private var clipboardCollectJob: Job? = null
+    private var hasCommittedCurrentCollection = false
     private var pendingPinnedItem: Clipboard? = null
     private var pendingScrollToTopOnOpen = false
     private var clipboardGeneration = 0
@@ -326,6 +327,28 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
 
     private fun canUpdateClipboard(): Boolean =
         mAdapter != null && isAttachedToWindow && isShown && windowVisibility == VISIBLE
+
+    private fun isRecyclerViewAtTop(): Boolean {
+        val recyclerView = mRVSymbolsView ?: return true
+        return recyclerView.childCount == 0 || !recyclerView.canScrollVertically(-1)
+    }
+
+    private fun resetRecyclerViewToTop() {
+        val recyclerView = mRVSymbolsView ?: return
+        recyclerView.stopScroll()
+        when (val lm = recyclerView.layoutManager) {
+            is StaggeredGridLayoutManager -> {
+                lm.invalidateSpanAssignments()
+                lm.scrollToPositionWithOffset(0, 0)
+            }
+            is LinearLayoutManager -> {
+                lm.scrollToPositionWithOffset(0, 0)
+            }
+            else -> {
+                recyclerView.scrollToPosition(0)
+            }
+        }
+    }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
@@ -361,10 +384,10 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
         clipboardGeneration++
         clipboardCollectJob?.cancel()
         clipboardCollectJob = null
+        hasCommittedCurrentCollection = false
         pendingPinnedItem = null
         pendingScrollToTopOnOpen = true
-        mRVSymbolsView?.stopScroll()
-        mRVSymbolsView?.scrollToPosition(0)
+        resetRecyclerViewToTop()
         activeActionPopup?.dismiss()
         activeActionPopup = null
     }
@@ -372,8 +395,11 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
     private fun startCollectingClipboard() {
         if (!canUpdateClipboard() || clipboardCollectJob?.isActive == true) return
         val generation = clipboardGeneration
+        hasCommittedCurrentCollection = false
         clipboardCollectJob = inputView.service.collectWhenStarted(AppDatabase.instance.clipboardDao().getAllFlow()) { list ->
             if (!canUpdateClipboard() || generation != clipboardGeneration) return@collectWhenStarted
+            val previousList = mAllClipboardList.toList()
+            val wasAtTop = isRecyclerViewAtTop()
             mAllClipboardList.clear()
             mAllClipboardList.addAll(list)
             val hasUnpinned = !clearInProgress && list.any { it.isKeep == 0 }
@@ -385,17 +411,26 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
             }
             mAdapter?.updateData(mAllClipboardList) {
                 if (canUpdateClipboard() && generation == clipboardGeneration) {
-                    (mRVSymbolsView?.layoutManager as? StaggeredGridLayoutManager)?.invalidateSpanAssignments()
-                    // Keep the intent until a committed list contains the pinned version.
+                    hasCommittedCurrentCollection = true
                     val pinnedItem = pendingPinnedItem
-                    if (pinnedItem != null && list.any { it == pinnedItem }) {
+                    val pinnedItemMatched = pinnedItem != null && list.any { it == pinnedItem }
+                    if (pinnedItemMatched) {
                         pendingPinnedItem = null
-                        mRVSymbolsView?.stopScroll()
-                        mRVSymbolsView?.scrollToPosition(0)
-                    } else if (pendingScrollToTopOnOpen) {
+                    }
+                    val shouldScrollTop = shouldResetClipboardScroll(
+                        pendingScrollToTopOnOpen = pendingScrollToTopOnOpen,
+                        pendingPinnedItemMatched = pinnedItemMatched,
+                        wasAtTop = wasAtTop,
+                        previousList = previousList,
+                        newList = list,
+                    )
+                    if (pendingScrollToTopOnOpen) {
                         pendingScrollToTopOnOpen = false
-                        mRVSymbolsView?.stopScroll()
-                        mRVSymbolsView?.scrollToPosition(0)
+                    }
+                    if (shouldScrollTop) {
+                        resetRecyclerViewToTop()
+                    } else {
+                        (mRVSymbolsView?.layoutManager as? StaggeredGridLayoutManager)?.invalidateSpanAssignments()
                     }
                 }
             }
@@ -463,7 +498,9 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
         actionsLayout?.visibility = VISIBLE
         activeActionPopup?.dismiss()
         activeActionPopup = null
-        pendingScrollToTopOnOpen = true
+        if (!hasCommittedCurrentCollection) {
+            pendingScrollToTopOnOpen = true
+        }
         updateClipboardLayout()
 
         if (mAdapter == null) {
@@ -480,13 +517,7 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
             }
             mRVSymbolsView?.adapter = mAdapter
         } else if ((mAdapter?.itemCount ?: 0) > 0) {
-            mRVSymbolsView?.post {
-                if (pendingScrollToTopOnOpen && canUpdateClipboard()) {
-                    pendingScrollToTopOnOpen = false
-                    mRVSymbolsView?.stopScroll()
-                    mRVSymbolsView?.scrollToPosition(0)
-                }
-            }
+            resetRecyclerViewToTop()
         }
         updateClipboardCollection()
     }
@@ -697,5 +728,30 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
     companion object {
         private const val MINIMUM_CARD_WIDTH_DP = 144f
         private const val COLOR_DESTRUCTIVE = 0xffdf5a5a.toInt()
+
+        internal fun shouldResetClipboardScroll(
+            pendingScrollToTopOnOpen: Boolean,
+            pendingPinnedItemMatched: Boolean,
+            wasAtTop: Boolean,
+            previousList: List<Clipboard>,
+            newList: List<Clipboard>,
+        ): Boolean {
+            if (newList.isEmpty()) return false
+            if (pendingScrollToTopOnOpen || pendingPinnedItemMatched) return true
+            if (!wasAtTop) return false
+            return previousList.isEmpty() ||
+                previousList.firstOrNull() != newList.firstOrNull() ||
+                isTopEntryPromoted(
+                    previousList.firstOrNull { it.isKeep == 0 },
+                    newList.firstOrNull { it.isKeep == 0 },
+                )
+        }
+
+        private fun isTopEntryPromoted(previous: Clipboard?, current: Clipboard?): Boolean {
+            if (current == null) return false
+            if (previous == null) return true
+            return (current.content != previous.content && current.time >= previous.time) ||
+                (current.content == previous.content && current.time > previous.time)
+        }
     }
 }

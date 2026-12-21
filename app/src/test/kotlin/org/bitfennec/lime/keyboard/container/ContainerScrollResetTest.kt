@@ -1,5 +1,6 @@
 package org.bitfennec.lime.keyboard.container
 
+import org.bitfennec.lime.database.entity.Clipboard
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -42,5 +43,72 @@ class ContainerScrollResetTest {
             lastFirstText = null
         )
         assertFalse("Unchanged null candidates must not reset scroll", shouldResetNull)
+    }
+
+    @Test
+    fun testClipboardResetScrollPolicy() {
+        val oldItem = Clipboard(content = "old", time = 100L, isKeep = 0)
+        val newItem = Clipboard(content = "new", time = 200L, isKeep = 0)
+        val pinnedItem = Clipboard(content = "pinned", time = 50L, isKeep = 1)
+
+        assertTrue(
+            ClipBoardContainer.shouldResetClipboardScroll(
+                pendingScrollToTopOnOpen = true,
+                pendingPinnedItemMatched = false,
+                wasAtTop = false,
+                previousList = listOf(oldItem),
+                newList = listOf(newItem, oldItem),
+            )
+        )
+
+        assertTrue(
+            ClipBoardContainer.shouldResetClipboardScroll(
+                pendingScrollToTopOnOpen = false,
+                pendingPinnedItemMatched = true,
+                wasAtTop = false,
+                previousList = listOf(oldItem),
+                newList = listOf(pinnedItem, oldItem),
+            )
+        )
+
+        assertTrue(
+            ClipBoardContainer.shouldResetClipboardScroll(
+                pendingScrollToTopOnOpen = false,
+                pendingPinnedItemMatched = false,
+                wasAtTop = true,
+                previousList = listOf(oldItem),
+                newList = listOf(newItem, oldItem),
+            )
+        )
+
+        assertTrue(
+            ClipBoardContainer.shouldResetClipboardScroll(
+                pendingScrollToTopOnOpen = false,
+                pendingPinnedItemMatched = false,
+                wasAtTop = true,
+                previousList = listOf(pinnedItem, oldItem),
+                newList = listOf(pinnedItem, newItem, oldItem),
+            )
+        )
+
+        assertFalse(
+            ClipBoardContainer.shouldResetClipboardScroll(
+                pendingScrollToTopOnOpen = false,
+                pendingPinnedItemMatched = false,
+                wasAtTop = false,
+                previousList = listOf(oldItem),
+                newList = listOf(newItem, oldItem),
+            )
+        )
+
+        assertFalse(
+            ClipBoardContainer.shouldResetClipboardScroll(
+                pendingScrollToTopOnOpen = false,
+                pendingPinnedItemMatched = false,
+                wasAtTop = true,
+                previousList = listOf(oldItem),
+                newList = emptyList(),
+            )
+        )
     }
 }
