@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Clipboard Panel Scroll & Staggered Grid Layout**: Fixed a race condition where reopening the clipboard panel after copying consumed the scroll-to-top flag before Room/DiffUtil committed the new entry, eliminated top-left blank gaps in `StaggeredGridLayoutManager` by resetting span assignments with `scrollToPositionWithOffset(0, 0)`, and avoided redundant `showClipBoardView()` reloads when new entries arrive while the panel is already open.
+- **IME Memory Leaks & Bitmap OOM**: Scoped `InputView` and `CandidateView` flow collectors to view attach/detach lifecycle (and cancelled them on view replacement or service destroy), released `KeyboardManager` singleton references on `ImeService.onDestroy()`, closed custom theme `FileInputStream` handles, cached keyboard background drawables across `onStartInputView()` calls with immediate recycling of temporary unscaled custom bitmaps, released offscreen keyboard/handwriting bitmaps on `onTrimMemory`, and disabled unnecessary EmojiCompat filtering on `CandidatesPreeditView`.
 
 ---
 
