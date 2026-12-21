@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.9.9] - 2026-12-21
+
+### Fixed
+- **Clipboard Panel Scroll & Staggered Grid Layout**: Fixed a race condition where reopening the clipboard panel after copying consumed the scroll-to-top flag before Room/DiffUtil committed the new entry, eliminated top-left blank gaps in `StaggeredGridLayoutManager` by resetting span assignments with `scrollToPositionWithOffset(0, 0)`, and avoided redundant `showClipBoardView()` reloads when new entries arrive while the panel is already open.
+
+---
+
 ## [0.9.8] - 2026-12-06
 
 ### Added
