@@ -287,6 +287,9 @@ class ImeService : InputMethodService(), LifecycleOwner {
 
     override fun onCreateInputView(): View {
         ensureWindowLifecycleOwner()
+        if (::mInputView.isInitialized) {
+            mInputView.stopFlowCollectors()
+        }
         mInputView = InputView(baseContext, this)
         mInputView.setViewTreeLifecycleOwner(this)
         mInputView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
@@ -301,6 +304,9 @@ class ImeService : InputMethodService(), LifecycleOwner {
 
     override fun onCreateCandidatesView(): View {
         ensureWindowLifecycleOwner()
+        if (::mCandidateView.isInitialized) {
+            mCandidateView.stopFlowCollectors()
+        }
         mCandidateView = CandidateView(baseContext, this)
         mCandidateView.setViewTreeLifecycleOwner(this)
         mCandidateView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
@@ -471,7 +477,12 @@ class ImeService : InputMethodService(), LifecycleOwner {
         clearStylusHandwritingView()
         if (isSoftKeyboard && ::mInputView.isInitialized) {
             mInputView.onVoiceCancel()
+            mInputView.stopFlowCollectors()
         }
+        if (::mCandidateView.isInitialized) {
+            mCandidateView.stopFlowCollectors()
+        }
+        KeyboardManager.instance.release()
         VoiceRecognitionEngine.release()
         HandwritingEngine.release()
         EnginePipeline.invalidateSession()
@@ -492,6 +503,7 @@ class ImeService : InputMethodService(), LifecycleOwner {
             if (isSoftKeyboard && ::mInputView.isInitialized) {
                 mInputView.onVoiceCancel()
             }
+            KeyboardManager.instance.trimMemory()
             KeyboardLoaderUtil.instance.clearKeyboardMap()
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {

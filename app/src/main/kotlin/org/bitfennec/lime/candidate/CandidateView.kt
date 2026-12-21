@@ -6,6 +6,7 @@ import android.view.LayoutInflater
 import android.widget.RelativeLayout
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import kotlinx.coroutines.Job
 import org.bitfennec.lime.R
 import org.bitfennec.lime.core.CandidateListItem
 import org.bitfennec.lime.data.theme.ThemeManager
@@ -33,6 +34,8 @@ class CandidateView(context: Context, private val service: ImeService) : Relativ
     private val mChoiceNotifier = ChoiceNotifier()
     var mSkbRoot: RelativeLayout
     var mSkbCandidatesBarView: FloatCandidateBar
+    private var candidatesFlowJob: Job? = null
+    private var engineStateFlowJob: Job? = null
 
     init {
         initDisplayCutout()
@@ -41,12 +44,33 @@ class CandidateView(context: Context, private val service: ImeService) : Relativ
         addView(mSkbRoot)
         mSkbCandidatesBarView = mSkbRoot.findViewById(R.id.candidates_bar)
         initView()
-        service.collectWhenStarted(DecodingInfo.candidatesFlow) {
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        startFlowCollectors()
+    }
+
+    override fun onDetachedFromWindow() {
+        stopFlowCollectors()
+        super.onDetachedFromWindow()
+    }
+
+    private fun startFlowCollectors() {
+        stopFlowCollectors()
+        candidatesFlowJob = service.collectWhenStarted(DecodingInfo.candidatesFlow) {
             mSkbCandidatesBarView.showCandidates(skipUnchanged = true)
         }
-        service.collectWhenStarted(EnginePipeline.stateFlow) {
+        engineStateFlowJob = service.collectWhenStarted(EnginePipeline.stateFlow) {
             mSkbCandidatesBarView.showCandidates(skipUnchanged = true)
         }
+    }
+
+    fun stopFlowCollectors() {
+        candidatesFlowJob?.cancel()
+        candidatesFlowJob = null
+        engineStateFlowJob?.cancel()
+        engineStateFlowJob = null
     }
 
     private fun initDisplayCutout() {

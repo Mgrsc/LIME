@@ -81,7 +81,7 @@ sealed class Theme : Parcelable {
                 val safeName = File(croppedFilePath).name
                 val cropped = File(themeDir, safeName).canonicalFile
                 if (cropped.parentFile != themeDir || !cropped.exists()) return null
-                val bitmap = BitmapFactory.decodeStream(cropped.inputStream()) ?: return null
+                val bitmap = cropped.inputStream().use { BitmapFactory.decodeStream(it) } ?: return null
                 return BitmapDrawable(Launcher.instance.context.resources, bitmap).apply {
                     colorFilter = DarkenColorFilter(100 - brightness)
                 }

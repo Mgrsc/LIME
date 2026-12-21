@@ -27,6 +27,8 @@ import org.bitfennec.lime.prefs.InputFeedbacks.HapticEvent
 import org.bitfennec.lime.R
 import org.bitfennec.lime.candidate.CandidateViewListener
 import org.bitfennec.lime.data.emojicon.EmojiconData.SymbolPreset
+import kotlinx.coroutines.Job
+import org.bitfennec.lime.data.theme.Theme
 import org.bitfennec.lime.data.theme.ThemeManager
 import org.bitfennec.lime.entity.StringQueue
 import org.bitfennec.lime.keyboard.model.SoftKey
@@ -98,6 +100,17 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
     private var mVoiceOverlay: VoiceInputOverlayView? = null
     private var softHandwritingKeyboard: HandwritingKeyboard? = null
     private var stylusHandwritingKeyboard: HandwritingKeyboard? = null
+    private var candidatesFlowJob: Job? = null
+    private var engineStateFlowJob: Job? = null
+    private var appliedBackgroundKey: BackgroundCacheKey? = null
+
+    private data class BackgroundCacheKey(
+        val theme: Theme,
+        val keyBorder: Boolean,
+        val isFloat: Boolean,
+        val width: Int,
+        val height: Int,
+    )
     val handwritingKeyboard: HandwritingKeyboard?
         get() = stylusHandwritingKeyboard ?: softHandwritingKeyboard
     private var mHeightAdjustBar: HeightAdjustBar? = null
@@ -210,8 +223,11 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
         addView(mHeightAdjustBar, heightBarLp)
 
         initView(context)
+    }
 
-        service.collectWhenStarted(DecodingInfo.candidatesFlow) { cands ->
+    private fun startFlowCollectors() {
+        stopFlowCollectors()
+        candidatesFlowJob = service.collectWhenStarted(DecodingInfo.candidatesFlow) { cands ->
             mSkbCandidatesBarView.showCandidates(skipUnchanged = true)
             if (cands.isEmpty()) {
                 if (KeyboardManager.instance.currentContainer is CandidatesContainer) {
@@ -222,10 +238,17 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
             }
             (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
         }
-        service.collectWhenStarted(EnginePipeline.stateFlow) {
+        engineStateFlowJob = service.collectWhenStarted(EnginePipeline.stateFlow) {
             mSkbCandidatesBarView.showCandidates(skipUnchanged = true)
             (KeyboardManager.instance.currentContainer as? InputBaseContainer)?.refreshCompositionState()
         }
+    }
+
+    fun stopFlowCollectors() {
+        candidatesFlowJob?.cancel()
+        candidatesFlowJob = null
+        engineStateFlowJob?.cancel()
+        engineStateFlowJob = null
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -403,33 +426,53 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
         val keyTextColor = activeTheme.keyTextColor
         val env = ImeEnvironment
 
-        val background = activeTheme.backgroundDrawable(ThemeManager.prefs.keyBorder.getValue())
-        if (env.keyboardModeFloat) {
-            val cornerRadius = DevicesUtils.dip2px(12).toFloat()
-            val strokeColor = Color.argb(45, Color.red(keyTextColor), Color.green(keyTextColor), Color.blue(keyTextColor))
-            val cardBg = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = cornerRadius
-                setColor(activeTheme.keyboardColor)
-                setStroke(DevicesUtils.dip2px(1f), strokeColor)
+        val keyBorder = ThemeManager.prefs.keyBorder.getValue()
+        val bgKey = BackgroundCacheKey(
+            theme = activeTheme,
+            keyBorder = keyBorder,
+            isFloat = env.keyboardModeFloat,
+            width = env.skbWidth,
+            height = env.inputAreaHeight,
+        )
+        if (bgKey != appliedBackgroundKey) {
+            if (env.keyboardModeFloat) {
+                val cornerRadius = DevicesUtils.dip2px(12).toFloat()
+                val strokeColor = Color.argb(45, Color.red(keyTextColor), Color.green(keyTextColor), Color.blue(keyTextColor))
+                val cardBg = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    this.cornerRadius = cornerRadius
+                    setColor(activeTheme.keyboardColor)
+                    setStroke(DevicesUtils.dip2px(1f), strokeColor)
+                }
+                mSkbRoot.background = cardBg
+                mSkbRoot.clipToOutline = true
+            } else {
+                val background = activeTheme.backgroundDrawable(keyBorder)
+                if (background is BitmapDrawable) {
+                    val targetWidth = env.skbWidth.coerceAtLeast(1)
+                    val targetHeight = env.inputAreaHeight.coerceAtLeast(1)
+                    val sourceBitmap = background.bitmap
+                    val scaledBitmap = sourceBitmap.scale(targetWidth, targetHeight)
+                    if (scaledBitmap !== sourceBitmap && activeTheme is Theme.Custom && activeTheme.backgroundImage != null) {
+                        sourceBitmap.recycle()
+                    }
+                    mSkbRoot.background = scaledBitmap.toDrawable(context.resources).apply {
+                        colorFilter = background.colorFilter
+                    }
+                } else {
+                    mSkbRoot.background = background
+                }
+                mSkbRoot.clipToOutline = false
             }
-            mSkbRoot.background = cardBg
-            mSkbRoot.clipToOutline = true
+            appliedBackgroundKey = bgKey
+        }
+        if (env.keyboardModeFloat) {
             val handleColor = Color.argb(160, Color.red(keyTextColor), Color.green(keyTextColor), Color.blue(keyTextColor))
             for (i in 0 until mLlKeyboardBottomHolder.childCount) {
                 val child = mLlKeyboardBottomHolder.getChildAt(i)
                 (child.background as? GradientDrawable)?.setColor(handleColor)
                 (child as? ImageView)?.drawable?.setTint(handleColor)
             }
-        } else if (background is BitmapDrawable) {
-            val scaledBitmap = background.bitmap.scale(env.skbWidth, env.inputAreaHeight)
-            mSkbRoot.background = scaledBitmap.toDrawable(context.resources).apply {
-                colorFilter = background.colorFilter
-            }
-            mSkbRoot.clipToOutline = false
-        } else {
-            mSkbRoot.background = background
-            mSkbRoot.clipToOutline = false
         }
         mSkbCandidatesBarView.updateTheme(keyTextColor)
         if (::mOnehandHoderLayout.isInitialized) {
@@ -1531,6 +1574,7 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        startFlowCollectors()
         initNavbarBackground(service)
         updateNavbarTheme()
         ViewCompat.requestApplyInsets(this)
@@ -1814,6 +1858,7 @@ class InputView(context: Context, val service: ImeService) : RelativeLayout(cont
     }
 
     override fun onDetachedFromWindow() {
+        stopFlowCollectors()
         hideKeyboardHeightAdjustBar()
         onVoiceCancel()
         super.onDetachedFromWindow()

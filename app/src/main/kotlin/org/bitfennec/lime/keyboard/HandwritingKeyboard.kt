@@ -111,7 +111,13 @@ class HandwritingKeyboard(context: Context?) : TextKeyboard(context) {
 
     override fun onDetachedFromWindow() {
         cancelPendingRecognition()
+        releaseBuffer()
         super.onDetachedFromWindow()
+    }
+
+    fun releaseBuffer() {
+        mSignatureBitmap = null
+        mSignatureBitmapCanvas = null
     }
 
     fun hasStrokes(): Boolean = mStrokes.isNotEmpty() || mPoints.isNotEmpty()

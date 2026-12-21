@@ -23,10 +23,10 @@ class KeyboardManager {
     enum class KeyboardType {
         T9, QWERTY, QWERTYABC, NUMBER, SYMBOL, SETTINGS, HANDWRITING, CANDIDATES, ClipBoard, TEXTEDIT, VOICE_DOWNLOAD
     }
-    private lateinit var mInputView: InputView
+    private var mInputView: InputView? = null
     val inputView: InputView?
-        get() = if (::mInputView.isInitialized) mInputView else null
-    private lateinit var mKeyboardRootView: InputViewParent
+        get() = mInputView
+    private var mKeyboardRootView: InputViewParent? = null
     private val keyboards = HashMap<KeyboardType, BaseContainer?>()
     private var keyboardSurface: KeyboardSurface? = null
     var currentContainer: BaseContainer? = null
@@ -36,7 +36,7 @@ class KeyboardManager {
         keyboards.clear()
         keyboardSurface?.detach()
         keyboardSurface = null
-        if (::mKeyboardRootView.isInitialized) mKeyboardRootView.clearViews()
+        mKeyboardRootView?.clearViews()
         currentContainer = null
         mKeyboardRootView = keyboardRootView
         mInputView = inputView
@@ -44,19 +44,35 @@ class KeyboardManager {
 
     fun clearKeyboard() {
         if (currentContainer is HandwritingContainer) {
-            if (::mInputView.isInitialized) {
-                mInputView.endHandwritingSession()
-            }
+            mInputView?.endHandwritingSession()
         }
         keyboards.clear()
         keyboardSurface?.detach()
         keyboardSurface = null
         currentContainer = null
-        if (::mKeyboardRootView.isInitialized) mKeyboardRootView.clearViews()
-        if (::mInputView.isInitialized) {
-            mInputView.initView(mInputView.context)
+        mKeyboardRootView?.clearViews()
+        mInputView?.let { iv ->
+            iv.initView(iv.context)
             switchKeyboard()
         }
+    }
+
+    fun trimMemory() {
+        keyboardSurface?.releaseBuffer()
+        (keyboards[KeyboardType.HANDWRITING] as? HandwritingContainer)?.handwritingKeyboard?.releaseBuffer()
+    }
+
+    fun release() {
+        if (currentContainer is HandwritingContainer) {
+            mInputView?.endHandwritingSession()
+        }
+        keyboards.clear()
+        keyboardSurface?.detach()
+        keyboardSurface = null
+        currentContainer = null
+        mKeyboardRootView?.clearViews()
+        mKeyboardRootView = null
+        mInputView = null
     }
 
     fun switchKeyboard(layout: Int = InputModeSwitcher.skbLayout) {
@@ -68,26 +84,27 @@ class KeyboardManager {
             else -> KeyboardType.T9
         }
         switchKeyboard(keyboardName)
-        if (::mInputView.isInitialized) mInputView.updateCandidateBar()
+        mInputView?.updateCandidateBar()
     }
 
     fun switchKeyboard(keyboardName: KeyboardType) {
-        if (!::mKeyboardRootView.isInitialized) return
+        val rootView = mKeyboardRootView ?: return
+        val iv = mInputView ?: return
         var container = keyboards[keyboardName]
         val isNewContainer = container == null
         if (container == null) {
             container = when (keyboardName) {
-                KeyboardType.CANDIDATES ->  CandidatesContainer(Launcher.instance.context, mInputView)
-                KeyboardType.HANDWRITING -> HandwritingContainer(Launcher.instance.context, mInputView)
-                KeyboardType.NUMBER -> T9TextContainer(Launcher.instance.context, mInputView, InputModeSwitcher.MASK_SKB_LAYOUT_NUMBER, inputKeyboardSurface())
-                KeyboardType.QWERTY -> QwertyContainer(Launcher.instance.context, mInputView, InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN, inputKeyboardSurface())
-                KeyboardType.SETTINGS -> SettingsContainer(Launcher.instance.context, mInputView)
-                KeyboardType.SYMBOL -> SymbolContainer(Launcher.instance.context, mInputView)
-                KeyboardType.QWERTYABC -> QwertyContainer(Launcher.instance.context, mInputView, InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_ABC, inputKeyboardSurface())
-                KeyboardType.ClipBoard -> ClipBoardContainer(Launcher.instance.context, mInputView)
-                KeyboardType.TEXTEDIT -> TextEditContainer(Launcher.instance.context, mInputView)
-                KeyboardType.VOICE_DOWNLOAD -> VoiceDownloadContainer(Launcher.instance.context, mInputView)
-                else ->  T9TextContainer(Launcher.instance.context, mInputView, AppPrefs.getInstance().internal.inputDefaultMode.getValue() and InputModeSwitcher.MASK_SKB_LAYOUT, inputKeyboardSurface())
+                KeyboardType.CANDIDATES ->  CandidatesContainer(Launcher.instance.context, iv)
+                KeyboardType.HANDWRITING -> HandwritingContainer(Launcher.instance.context, iv)
+                KeyboardType.NUMBER -> T9TextContainer(Launcher.instance.context, iv, InputModeSwitcher.MASK_SKB_LAYOUT_NUMBER, inputKeyboardSurface(iv))
+                KeyboardType.QWERTY -> QwertyContainer(Launcher.instance.context, iv, InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN, inputKeyboardSurface(iv))
+                KeyboardType.SETTINGS -> SettingsContainer(Launcher.instance.context, iv)
+                KeyboardType.SYMBOL -> SymbolContainer(Launcher.instance.context, iv)
+                KeyboardType.QWERTYABC -> QwertyContainer(Launcher.instance.context, iv, InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_ABC, inputKeyboardSurface(iv))
+                KeyboardType.ClipBoard -> ClipBoardContainer(Launcher.instance.context, iv)
+                KeyboardType.TEXTEDIT -> TextEditContainer(Launcher.instance.context, iv)
+                KeyboardType.VOICE_DOWNLOAD -> VoiceDownloadContainer(Launcher.instance.context, iv)
+                else ->  T9TextContainer(Launcher.instance.context, iv, AppPrefs.getInstance().internal.inputDefaultMode.getValue() and InputModeSwitcher.MASK_SKB_LAYOUT, inputKeyboardSurface(iv))
             }
             keyboards[keyboardName] = container
         }
@@ -95,9 +112,7 @@ class KeyboardManager {
             (currentContainer as? InputBaseContainer)?.cancelActiveTouch()
             if (currentContainer is HandwritingContainer && container !is HandwritingContainer) {
                 if (container !is CandidatesContainer) {
-                    if (::mInputView.isInitialized) {
-                        mInputView.endHandwritingSession()
-                    }
+                    iv.endHandwritingSession()
                 }
                 org.bitfennec.lime.core.HandwritingEngine.scheduleIdleUnload(60_000L)
             }
@@ -105,17 +120,17 @@ class KeyboardManager {
         if (isNewContainer || container is InputBaseContainer || container is TextEditContainer) {
             container.updateSkbLayout()
         }
-        mKeyboardRootView.showView(container)
+        rootView.showView(container)
         currentContainer = container
     }
 
     val isInputKeyboard: Boolean
         get() = currentContainer is InputBaseContainer
 
-    private fun inputKeyboardSurface(): KeyboardSurface {
+    private fun inputKeyboardSurface(inputView: InputView): KeyboardSurface {
         val current = keyboardSurface
         if (current != null) return current
-        val created = KeyboardSurface(Launcher.instance.context, mInputView)
+        val created = KeyboardSurface(Launcher.instance.context, inputView)
         keyboardSurface = created
         return created
     }

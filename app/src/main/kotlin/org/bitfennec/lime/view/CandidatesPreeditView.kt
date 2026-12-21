@@ -54,6 +54,7 @@ class CandidatesPreeditView(private val context: Context) {
 
     @SuppressLint("ClickableViewAccessibility")
     val composingView: TextView = AppCompatTextView(context).apply {
+        isEmojiCompatEnabled = false
         includeFontPadding = true
         typeface = LimeTypefaces.regular
         isFallbackLineSpacing = true

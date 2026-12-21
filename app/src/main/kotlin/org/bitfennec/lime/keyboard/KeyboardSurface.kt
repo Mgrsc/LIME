@@ -30,7 +30,12 @@ class KeyboardSurface(context: Context, inputView: InputView) {
 
     fun detach() {
         textKeyboard.cancelActiveTouch()
+        textKeyboard.closing()
         (textKeyboard.parent as? ViewGroup)?.removeView(textKeyboard)
+    }
+
+    fun releaseBuffer() {
+        textKeyboard.closing()
     }
 
     private fun layoutParams() = ConstraintLayout.LayoutParams(
